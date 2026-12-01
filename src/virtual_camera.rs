@@ -464,7 +464,7 @@ fn scene_writer(
     let stride = (WIDTH as usize * 4).div_ceil(256) * 256;
     let mut bgr = vec![0u8; (WIDTH * HEIGHT * 3) as usize];
     loop {
-        let reading = watch.reading();
+        let reading = watch.reading(&camera);
         read.store(reading, Ordering::Relaxed);
         if reported != Some(reading) {
             reported = Some(reading);
@@ -501,7 +501,9 @@ fn raw_writer(frames: &Receiver<RgbaFrame>, tap: &FrameTap, report: &dyn Fn(Virt
     let mut reported = None;
     let mut bgr = Vec::new();
     loop {
-        let reading = watch.reading();
+        let reading = camera
+            .as_ref()
+            .is_some_and(|(camera, ..)| watch.reading(camera));
         tap.wanted
             .store(camera.is_none() || reading, Ordering::Relaxed);
         if let Some((_, width, height)) = camera
@@ -638,6 +640,8 @@ mod driver {
     type SendFrame = unsafe extern "C" fn(*mut c_void, *const c_void);
     /// `scDeleteCamera`.
     type DeleteCamera = unsafe extern "C" fn(*mut c_void);
+    /// `scIsConnected`: whether a program has the webcam open (reading or not).
+    type IsConnected = unsafe extern "C" fn(*mut c_void) -> bool;
 
     /// The 64-bit driver of `feed`, next to `piviz.exe`.
     fn dll(feed: Feed) -> &'static str {
@@ -698,7 +702,6 @@ mod driver {
     }
 
     /// Whether Windows uses this PiViz's own driver for `feed`: the very same file content.
-    /// Another copy or version may not count the frames read (see [`ReadWatch`]).
     pub fn current(feed: Feed) -> bool {
         let (Some(registered), Some(own)) = (registered_path(feed), path(dll(feed))) else {
             return false;
@@ -773,12 +776,14 @@ mod driver {
         }
     }
 
-    /// Watches the count of frames the programs reading `feed`'s webcam asked for (kept by the
-    /// driver in `<name>/Reading`): someone reads while it moves. A driver that is not this
-    /// PiViz's may not count: then everyone is assumed to read, and frames always go.
+    /// Whether a program reads `feed`'s webcam. Receivers record their protocol version in the
+    /// shared header, which keeps the lowest: with none connected, nobody reads; with only
+    /// PiViz's (version 3), they count the frames they ask for in `<name>/Reading`, and someone
+    /// reads while that count moves; with an older one (a program that loaded an older driver),
+    /// it may read without counting, so frames always go.
     pub struct ReadWatch {
-        /// Whether the registered driver is this PiViz's, which counts.
-        trusted: bool,
+        /// Name of the shared header, null-terminated.
+        header: Vec<u16>,
         /// Name of the shared count, null-terminated.
         name: Vec<u16>,
         /// The mapping and the count in it, once a reader created it.
@@ -793,7 +798,7 @@ mod driver {
         /// Watches `feed`'s webcam.
         pub fn new(feed: Feed) -> Self {
             Self {
-                trusted: current(feed),
+                header: wide(format!("{}/SharedMemory", feed.name()).as_ref()),
                 name: wide(format!("{}/Reading", feed.name()).as_ref()),
                 view: None,
                 last: 0,
@@ -801,12 +806,39 @@ mod driver {
             }
         }
 
-        /// Whether a program asked for a frame within the last second. Readers ask at least
-        /// twice a second, even while no frame comes.
-        pub fn reading(&mut self) -> bool {
-            if !self.trusted {
-                return true;
+        /// Whether a program reads `camera`'s pictures: see [`ReadWatch`]. Counting readers ask
+        /// at least twice a second, even while no frame comes.
+        pub fn reading(&mut self, camera: &Camera) -> bool {
+            if !camera.connected() {
+                return false;
             }
+            let counting = self.lowest_version().is_some_and(|v| v >= 3);
+            if counting { self.count_moved() } else { true }
+        }
+
+        /// The lowest protocol version among the connected receivers, from the shared header.
+        fn lowest_version(&self) -> Option<u8> {
+            // SAFETY: a valid null-terminated name.
+            let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.header.as_ptr()) };
+            if mapping.is_null() {
+                return None;
+            }
+            // SAFETY: `mapping` is open; the header is more than 16 bytes.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 16) };
+            let version = (!view.Value.is_null()).then(|| {
+                // SAFETY: the version is byte 13 of softcam's header (FrameBuffer.cpp).
+                let version = unsafe { view.Value.cast::<u8>().add(13).read_volatile() };
+                // SAFETY: mapped above.
+                unsafe { UnmapViewOfFile(view) };
+                version
+            });
+            // SAFETY: opened above.
+            unsafe { CloseHandle(mapping) };
+            version
+        }
+
+        /// Whether the count of frames read moved within the last second.
+        fn count_moved(&mut self) -> bool {
             if self.view.is_none() {
                 // SAFETY: a valid null-terminated name.
                 let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.name.as_ptr()) };
@@ -859,6 +891,8 @@ mod driver {
         send: SendFrame,
         /// `scDeleteCamera`.
         delete: DeleteCamera,
+        /// `scIsConnected`.
+        is_connected: IsConnected,
     }
 
     impl Camera {
@@ -889,9 +923,10 @@ mod driver {
                     GetProcAddress(library, c"scCreateCamera".as_ptr().cast()),
                     GetProcAddress(library, c"scSendFrame".as_ptr().cast()),
                     GetProcAddress(library, c"scDeleteCamera".as_ptr().cast()),
+                    GetProcAddress(library, c"scIsConnected".as_ptr().cast()),
                 )
             };
-            let (Some(create), Some(send), Some(delete)) = functions else {
+            let (Some(create), Some(send), Some(delete), Some(is_connected)) = functions else {
                 let error = failed();
                 // SAFETY: loaded above, nothing from it is kept.
                 unsafe { FreeLibrary(library) };
@@ -900,11 +935,12 @@ mod driver {
             /// What `GetProcAddress` returns.
             type Proc = unsafe extern "system" fn() -> isize;
             // SAFETY: the types match softcam.h (__cdecl is the C calling convention on x64).
-            let (create, send, delete) = unsafe {
+            let (create, send, delete, is_connected) = unsafe {
                 (
                     std::mem::transmute::<Proc, CreateCamera>(create),
                     std::mem::transmute::<Proc, SendFrame>(send),
                     std::mem::transmute::<Proc, DeleteCamera>(delete),
+                    std::mem::transmute::<Proc, IsConnected>(is_connected),
                 )
             };
             // SAFETY: positive multiples of 4, as softcam requires (callers ensure it).
@@ -919,7 +955,14 @@ mod driver {
                 handle,
                 send,
                 delete,
+                is_connected,
             })
+        }
+
+        /// Whether a program has the webcam open (reading or not).
+        pub fn connected(&self) -> bool {
+            // SAFETY: `handle` is open.
+            unsafe { (self.is_connected)(self.handle) }
         }
 
         /// Publishes a packed BGR picture of the size given to [`Camera::open`]; waits until the

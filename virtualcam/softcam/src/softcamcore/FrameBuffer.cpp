@@ -11,7 +11,9 @@ namespace softcam {
 
 const char NamedMutexName[] = PIVIZ_CAMERA_NAME "/NamedMutex";
 const char SharedMemoryName[] = PIVIZ_CAMERA_NAME "/SharedMemory";
-const uint8_t ProtocolVersion = 2;
+// PiViz: 3, receivers that count the frames they read (DShowSoftcam.cpp). The header keeps the
+// lowest version among connected receivers, so PiViz knows when one may not count.
+const uint8_t ProtocolVersion = 3;
 
 
 struct FrameBuffer::Header
@@ -21,7 +23,7 @@ struct FrameBuffer::Header
     uint16_t    m_height;
     float       m_framerate;
     uint8_t     m_is_active;
-    uint8_t     m_connected_min_version; // 0 or 1 or 2
+    uint8_t     m_connected_min_version; // 0 or 1 or 2 or 3 (PiViz)
     uint8_t     m_watchdog_sender_heartbeat;
     uint8_t     m_watchdog_receiver_heartbeat;
     uint64_t    m_frame_counter;
