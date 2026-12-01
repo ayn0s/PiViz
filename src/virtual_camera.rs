@@ -121,9 +121,12 @@ pub struct VirtualCamera {
     pub status: VirtualCameraStatus,
     /// What the raw webcam's writer thread last reported.
     pub raw_status: VirtualCameraStatus,
-    /// Whether Windows knows both drivers (checked at startup and after
-    /// [`VirtualCamera::install`]).
+    /// Whether Windows uses this PiViz's own drivers for both webcams (checked at startup and
+    /// after [`VirtualCamera::install`]).
     pub installed: bool,
+    /// Whether Windows uses drivers from another copy or version of PiViz: the webcams work, but
+    /// installing again brings the drivers in line.
+    pub outdated: bool,
     /// An installation or removal is waiting for the administrator prompt or running.
     pub installing: bool,
     /// Why the last installation or removal failed.
@@ -153,9 +156,16 @@ impl VirtualCamera {
     }
 }
 
-/// Whether Windows knows both drivers.
-fn all_registered() -> bool {
-    Feed::ALL.into_iter().all(driver::registered)
+/// Whether Windows uses this PiViz's own drivers, for both webcams.
+fn all_current() -> bool {
+    Feed::ALL.into_iter().all(driver::current)
+}
+
+/// Whether Windows knows a driver that is not this PiViz's (another copy or version).
+fn any_outdated() -> bool {
+    Feed::ALL
+        .into_iter()
+        .any(|feed| driver::registered(feed) && !driver::current(feed))
 }
 
 /// What the threads report.
@@ -205,7 +215,8 @@ impl Plugin for VirtualCameraPlugin {
         app.insert_resource(VirtualCamera {
             status: VirtualCameraStatus::Off,
             raw_status: VirtualCameraStatus::Off,
-            installed: all_registered(),
+            installed: all_current(),
+            outdated: any_outdated(),
             installing: false,
             install_error: None,
             reports: reports_tx.clone(),
@@ -291,7 +302,8 @@ fn run_writers(
             Report::Installed(result) => {
                 camera.installing = false;
                 camera.install_error = result.err();
-                camera.installed = all_registered();
+                camera.installed = all_current();
+                camera.outdated = any_outdated();
                 // Start again, now that the drivers are (or are no longer) there.
                 output.frames = None;
                 set_tap(None);
@@ -609,7 +621,7 @@ mod driver {
         FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
     };
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW,
+        HKEY, HKEY_CLASSES_ROOT, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
@@ -660,6 +672,38 @@ mod driver {
     /// A null-terminated UTF-16 copy of `s`, for Windows.
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain([0]).collect()
+    }
+
+    /// The driver file Windows uses for `feed`, if any.
+    fn registered_path(feed: Feed) -> Option<PathBuf> {
+        let mut buffer = vec![0u16; 1024];
+        let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: the key name is null-terminated; the buffer holds `bytes` bytes.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                key(feed),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+    }
+
+    /// Whether Windows uses this PiViz's own driver for `feed`: the very same file content.
+    /// Another copy or version may not count the frames read (see [`ReadWatch`]).
+    pub fn current(feed: Feed) -> bool {
+        let (Some(registered), Some(own)) = (registered_path(feed), path(dll(feed))) else {
+            return false;
+        };
+        matches!((std::fs::read(registered), std::fs::read(own)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// Whether Windows knows `feed`'s driver.
@@ -730,8 +774,11 @@ mod driver {
     }
 
     /// Watches the count of frames the programs reading `feed`'s webcam asked for (kept by the
-    /// driver in `<name>/Reading`): someone reads while it moves.
+    /// driver in `<name>/Reading`): someone reads while it moves. A driver that is not this
+    /// PiViz's may not count: then everyone is assumed to read, and frames always go.
     pub struct ReadWatch {
+        /// Whether the registered driver is this PiViz's, which counts.
+        trusted: bool,
         /// Name of the shared count, null-terminated.
         name: Vec<u16>,
         /// The mapping and the count in it, once a reader created it.
@@ -746,6 +793,7 @@ mod driver {
         /// Watches `feed`'s webcam.
         pub fn new(feed: Feed) -> Self {
             Self {
+                trusted: current(feed),
                 name: wide(format!("{}/Reading", feed.name()).as_ref()),
                 view: None,
                 last: 0,
@@ -756,6 +804,9 @@ mod driver {
         /// Whether a program asked for a frame within the last second. Readers ask at least
         /// twice a second, even while no frame comes.
         pub fn reading(&mut self) -> bool {
+            if !self.trusted {
+                return true;
+            }
             if self.view.is_none() {
                 // SAFETY: a valid null-terminated name.
                 let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.name.as_ptr()) };
@@ -898,6 +949,11 @@ mod driver {
 
     /// Never installed.
     pub fn registered(_feed: Feed) -> bool {
+        false
+    }
+
+    /// Never installed.
+    pub fn current(_feed: Feed) -> bool {
         false
     }
 

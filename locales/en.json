@@ -140,6 +140,7 @@
   "vcam.uninstall": "Uninstall the virtual camera",
   "vcam.install_hint": "Registers the webcam with Windows (or removes it). Windows asks for administrator rights once.",
   "vcam.installing": "Waiting for administrator approval…",
+  "vcam.outdated": "The installed driver comes from another PiViz version: the webcams work, but click “Install the virtual camera” to update it (and save work while nobody watches them).",
   "vcam.install_failed": "Failed: {error}",
 
   "audio.title": "Audio",

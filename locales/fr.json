@@ -140,6 +140,7 @@
   "vcam.uninstall": "Désinstaller la webcam virtuelle",
   "vcam.install_hint": "Déclare la webcam auprès de Windows (ou l’en retire). Windows demande une fois les droits administrateur.",
   "vcam.installing": "En attente de l’autorisation administrateur…",
+  "vcam.outdated": "Le pilote installé vient d’une autre version de PiViz : les webcams marchent, mais clique sur « Installer la webcam virtuelle » pour le mettre à jour (et économiser le calcul quand personne ne les regarde).",
   "vcam.install_failed": "Échec : {error}",
 
   "audio.title": "Audio",

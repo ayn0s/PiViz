@@ -931,6 +931,9 @@ fn virtual_camera_section(
         {
             camera.install(remove);
         }
+        if camera.outdated && !camera.installed {
+            ui.small(t.tr("vcam.outdated"));
+        }
         if camera.installing {
             ui.small(t.tr("vcam.installing"));
         }
