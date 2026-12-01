@@ -130,6 +130,7 @@
   "vcam.raw_hint": "Repasse l’image brute de ta webcam, telle qu’elle arrive, pour l’utiliser dans d’autres logiciels pendant que PiViz l’occupe. Ouvre la webcam même hors du mode caméra.",
   "vcam.raw_running": "Envoi en cours : {width} × {height}.",
   "vcam.waiting": "En attente de l’image de la webcam…",
+  "vcam.ready": "Prête : aucun logiciel ne lit cette webcam, rien n’est calculé pour l’instant.",
   "vcam.driver_missing": "Fichier {file} introuvable à côté de piviz.exe : réinstalle PiViz.",
   "vcam.not_installed": "Webcam virtuelle pas encore installée : clique sur « Installer la webcam virtuelle ».",
   "vcam.in_use": "La webcam virtuelle est déjà utilisée par un autre PiViz.",

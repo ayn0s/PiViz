@@ -29,6 +29,7 @@ use nokhwa::utils::{
 };
 use nokhwa::{Buffer, Camera, FormatDecoder};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zune_core::bytestream::ZCursor;
@@ -219,7 +220,9 @@ pub struct Webcam {
     /// For the settings window thread to report when it closes.
     event_tx: Sender<Event>,
     /// Copies of the captured frames, for whoever sets a sender in it.
-    pub tap: FrameTap,
+    pub tap: Arc<FrameTap>,
+    /// Whether the picture is shown (camera background): only then is it uploaded to the GPU.
+    shown: Arc<AtomicBool>,
 }
 
 /// The newest decoded frame, shared by the worker thread and the render world.
@@ -347,7 +350,13 @@ pub struct RgbaFrame {
 
 /// Where the capture thread also sends a copy of each frame, while something wants them (the raw
 /// virtual webcam, see [`crate::virtual_camera`]).
-pub type FrameTap = Arc<Mutex<Option<Sender<RgbaFrame>>>>;
+#[derive(Default)]
+pub struct FrameTap {
+    /// Where the copies go.
+    pub sender: Mutex<Option<Sender<RgbaFrame>>>,
+    /// Whether copies are wanted right now: a frame copy costs, so only while they are used.
+    pub wanted: AtomicBool,
+}
 
 /// The camera background: capture thread, texture upload, projection.
 pub struct WebcamPlugin;
@@ -358,13 +367,23 @@ impl Plugin for WebcamPlugin {
         let (event_tx, events) = crossbeam_channel::unbounded();
         let latest = LatestFrame(Arc::new(Mutex::new(None)));
         let worker_latest = latest.clone();
-        let tap = FrameTap::default();
+        let tap = Arc::new(FrameTap::default());
         let worker_tap = tap.clone();
+        let shown = Arc::new(AtomicBool::new(false));
+        let worker_shown = shown.clone();
         std::thread::Builder::new()
             .name("webcam".into())
             .spawn({
                 let event_tx = event_tx.clone();
-                move || worker(&cmd_rx, &event_tx, &worker_latest.0, &worker_tap)
+                move || {
+                    worker(
+                        &cmd_rx,
+                        &event_tx,
+                        &worker_latest.0,
+                        &worker_tap,
+                        &worker_shown,
+                    );
+                }
             })
             .expect("cannot start the webcam thread");
         let _ = cmds.send(Cmd::Refresh);
@@ -401,6 +420,7 @@ impl Plugin for WebcamPlugin {
             events,
             event_tx,
             tap,
+            shown,
         })
         .init_resource::<Calibration>()
         .add_systems(
@@ -476,6 +496,9 @@ fn receive_events(
 /// The camera runs with the camera background, or while the raw virtual webcam passes it on: the
 /// remembered device, else the first one.
 fn follow_settings(settings: Res<Settings>, session: Res<Session>, mut webcam: ResMut<Webcam>) {
+    webcam
+        .shown
+        .store(settings.background == Background::Camera, Ordering::Relaxed);
     let wanted = (settings.background == Background::Camera || session.raw_camera)
         .then(|| {
             session
@@ -606,6 +629,7 @@ fn worker(
     events: &Sender<Event>,
     latest: &Mutex<Option<RgbaFrame>>,
     tap: &FrameTap,
+    shown: &AtomicBool,
 ) {
     let mut camera: Option<Camera> = None;
     let mut failures = 0;
@@ -677,12 +701,21 @@ fn worker(
             None => {}
         }
         if let Some(cam) = camera.as_mut() {
+            // Decoding costs: only when the picture goes somewhere (and once, for its size).
+            let needed = shown.load(Ordering::Relaxed)
+                || tap.wanted.load(Ordering::Relaxed)
+                || detect.is_some()
+                || size.is_none();
             let decoded = cam.frame().ok().and_then(|buffer| {
+                if !needed {
+                    return Some(None);
+                }
                 let start = Instant::now();
-                decode(&buffer).map(|frame| (frame, start.elapsed()))
+                decode(&buffer).map(|frame| Some((frame, start.elapsed())))
             });
             match decoded {
-                Some((frame, decoding)) => {
+                Some(None) => failures = 0,
+                Some(Some((frame, decoding))) => {
                     failures = 0;
                     if let Some(rate) = meter.frame(decoding) {
                         let _ = events.send(Event::Rate(rate));
@@ -695,12 +728,15 @@ fn worker(
                     if let Some(current) = detect.take() {
                         spawn_detection(&frame, current, events);
                     }
-                    if let Ok(tap) = tap.lock()
-                        && let Some(sender) = tap.as_ref()
+                    if tap.wanted.load(Ordering::Relaxed)
+                        && let Ok(sender) = tap.sender.lock()
+                        && let Some(sender) = sender.as_ref()
                     {
                         let _ = sender.try_send(frame.clone());
                     }
-                    if let Ok(mut slot) = latest.lock() {
+                    if shown.load(Ordering::Relaxed)
+                        && let Ok(mut slot) = latest.lock()
+                    {
                         *slot = Some(frame);
                     }
                 }

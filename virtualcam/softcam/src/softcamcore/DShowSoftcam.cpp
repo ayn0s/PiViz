@@ -405,9 +405,34 @@ STDMETHODIMP SoftcamStream::NonDelegatingQueryInterface(REFIID riid, __deref_out
 }
 
 
+// PiViz: counts the frames receivers ask for, in a small shared memory of its own
+// (PIVIZ_CAMERA_NAME "/Reading"), so PiViz only produces frames while someone reads them. A
+// program that merely keeps the camera open (counted as connected by softcam) asks for none.
+static void pivizCountRead()
+{
+    static volatile LONG64* counter = []() -> volatile LONG64*
+    {
+        HANDLE mapping = CreateFileMappingA(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LONG64),
+            PIVIZ_CAMERA_NAME "/Reading");
+        if (!mapping)
+        {
+            return nullptr;
+        }
+        // Kept for the life of the process, like the counter.
+        return static_cast<volatile LONG64*>(
+            MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LONG64)));
+    }();
+    if (counter)
+    {
+        InterlockedIncrement64(counter);
+    }
+}
+
 HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
 {
     CheckPointer(pms,E_POINTER);
+    pivizCountRead();
 
     BYTE *pData;
     pms->GetPointer(&pData);

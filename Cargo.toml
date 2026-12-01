@@ -35,6 +35,8 @@ windows-sys = { version = "0.61", features = [
     # The virtual camera driver: loading it, finding it in the registry, registering it as
     # administrator.
     "Win32_System_LibraryLoader",
+    # Whether a program reads a virtual camera (a count the driver shares).
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

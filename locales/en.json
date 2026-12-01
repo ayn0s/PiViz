@@ -130,6 +130,7 @@
   "vcam.raw_hint": "Passes your webcam’s raw picture on, as it comes, so other software can use it while PiViz holds it. Opens the webcam even outside the camera background.",
   "vcam.raw_running": "Sending: {width} × {height}.",
   "vcam.waiting": "Waiting for the webcam picture…",
+  "vcam.ready": "Ready: no program reads this webcam, nothing is computed for now.",
   "vcam.driver_missing": "{file} is missing next to piviz.exe: reinstall PiViz.",
   "vcam.not_installed": "Virtual camera not installed yet: click “Install the virtual camera”.",
   "vcam.in_use": "The virtual camera is already used by another PiViz.",

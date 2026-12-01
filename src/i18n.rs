@@ -159,6 +159,7 @@ impl Tr {
         Some(match status {
             VirtualCameraStatus::Off => return None,
             VirtualCameraStatus::Waiting => self.tr("vcam.waiting").to_owned(),
+            VirtualCameraStatus::Ready => self.tr("vcam.ready").to_owned(),
             VirtualCameraStatus::Running { width, height, fps } => {
                 let size = [
                     ("width", width.to_string()),

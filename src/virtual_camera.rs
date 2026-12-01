@@ -15,7 +15,7 @@
 
 use crate::compose::{COMPOSE_LAYER, Canvas, canvas_center};
 use crate::persist::Session;
-use crate::webcam::{RgbaFrame, Webcam};
+use crate::webcam::{FrameTap, RgbaFrame, Webcam};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
@@ -23,7 +23,10 @@ use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::window::PrimaryWindow;
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Width of the scene webcam's picture.
 pub const WIDTH: u32 = 1920;
@@ -73,6 +76,9 @@ pub enum VirtualCameraStatus {
     /// Waiting for the first webcam picture (raw webcam).
     #[cfg_attr(not(windows), allow(dead_code))]
     Waiting,
+    /// Ready, but no program reads the webcam: nothing is produced until one does.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Ready,
     /// Pictures of this size are being sent.
     #[cfg_attr(not(windows), allow(dead_code))]
     Running {
@@ -177,6 +183,9 @@ struct Output {
     frames: Option<Sender<Vec<u8>>>,
     /// Frames per second of the running scene writer.
     fps: u32,
+    /// Whether a program reads the scene webcam (set by its writer): the picture is only read
+    /// back from the GPU then.
+    scene_read: Arc<AtomicBool>,
     /// Whether the raw writer runs (its frames come through the webcam's tap).
     raw: bool,
     /// For the writer threads to report their state.
@@ -249,6 +258,7 @@ fn setup(
         image,
         frames: None,
         fps: 0,
+        scene_read: Arc::default(),
         raw: false,
         reports_tx,
         reports_rx,
@@ -265,7 +275,8 @@ fn run_writers(
 ) {
     let output = &mut *output;
     let set_tap = |sender: Option<Sender<RgbaFrame>>| {
-        if let Ok(mut tap) = webcam.tap.lock() {
+        webcam.tap.wanted.store(false, Ordering::Relaxed);
+        if let Ok(mut tap) = webcam.tap.sender.lock() {
             *tap = sender;
         }
     };
@@ -298,8 +309,10 @@ fn run_writers(
             let (frames_tx, frames_rx) = bounded(2);
             output.frames = Some(frames_tx);
             output.fps = fps;
+            output.scene_read = Arc::default();
+            let read = output.scene_read.clone();
             spawn_writer(Feed::Scene, output.reports_tx.clone(), move |report| {
-                scene_writer(&frames_rx, fps, report);
+                scene_writer(&frames_rx, fps, &read, report);
             });
         }
         (false, true) => output.frames = None,
@@ -310,8 +323,9 @@ fn run_writers(
             let (frames_tx, frames_rx) = bounded(2);
             set_tap(Some(frames_tx));
             output.raw = true;
+            let tap = webcam.tap.clone();
             spawn_writer(Feed::Raw, output.reports_tx.clone(), move |report| {
-                raw_writer(&frames_rx, report);
+                raw_writer(&frames_rx, &tap, report);
             });
         }
         (false, true) => {
@@ -346,8 +360,10 @@ fn schedule_frame(
     let interval = 1.0 / f64::from(output.fps.max(1));
     // Half a frame of slack: at 60 fps on a 60 Hz display, a frame drawn a hair early must not
     // be skipped.
-    let due =
-        output.frames.is_some() && camera.status.running() && now + interval / 2.0 >= output.next;
+    let due = output.frames.is_some()
+        && camera.status.running()
+        && output.scene_read.load(Ordering::Relaxed)
+        && now + interval / 2.0 >= output.next;
     let (cam, projection, transform) = &mut *camera_entity;
     if cam.is_active != due {
         cam.is_active = due;
@@ -410,9 +426,20 @@ fn spawn_writer(
     }
 }
 
+/// How often the writers look whether a program reads their webcam, when no frame comes.
+#[cfg_attr(not(windows), allow(dead_code))]
+const READ_POLL: Duration = Duration::from_millis(250);
+
 #[cfg(windows)]
-/// Publishes the composed pictures (GPU readbacks), `fps` a second, until `frames` is closed.
-fn scene_writer(frames: &Receiver<Vec<u8>>, fps: u32, report: &dyn Fn(VirtualCameraStatus)) {
+/// Publishes the composed pictures (GPU readbacks), `fps` a second, until `frames` is closed;
+/// tells the main thread through `read` whether a program reads them, so it only reads the
+/// picture back from the GPU then.
+fn scene_writer(
+    frames: &Receiver<Vec<u8>>,
+    fps: u32,
+    read: &AtomicBool,
+    report: &dyn Fn(VirtualCameraStatus),
+) {
     let camera = match driver::Camera::open(Feed::Scene, WIDTH, HEIGHT, fps) {
         Ok(camera) => camera,
         Err(status) => {
@@ -420,28 +447,70 @@ fn scene_writer(frames: &Receiver<Vec<u8>>, fps: u32, report: &dyn Fn(VirtualCam
             return;
         }
     };
-    report(VirtualCameraStatus::Running {
-        width: WIDTH,
-        height: HEIGHT,
-        fps,
-    });
+    let mut watch = driver::ReadWatch::new(Feed::Scene);
+    let mut reported = None;
     let stride = (WIDTH as usize * 4).div_ceil(256) * 256;
     let mut bgr = vec![0u8; (WIDTH * HEIGHT * 3) as usize];
-    for rgba in frames {
-        if rgba_to_bgr(&rgba, stride, WIDTH, HEIGHT, &mut bgr) {
-            camera.send(&bgr);
+    loop {
+        let reading = watch.reading();
+        read.store(reading, Ordering::Relaxed);
+        if reported != Some(reading) {
+            reported = Some(reading);
+            report(if reading {
+                VirtualCameraStatus::Running {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    fps,
+                }
+            } else {
+                VirtualCameraStatus::Ready
+            });
+        }
+        match frames.recv_timeout(READ_POLL) {
+            Ok(rgba) => {
+                if reading && rgba_to_bgr(&rgba, stride, WIDTH, HEIGHT, &mut bgr) {
+                    camera.send(&bgr);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
 #[cfg(windows)]
 /// Passes the webcam's pictures on until `frames` is closed, at their own size and rate (cut to
-/// multiples of 4, as the driver needs); a new size reopens the driver.
-fn raw_writer(frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)) {
+/// multiples of 4, as the driver needs); a new size reopens the driver. Asks the capture thread
+/// (`tap`) for copies only to open the driver, then while a program reads the webcam.
+fn raw_writer(frames: &Receiver<RgbaFrame>, tap: &FrameTap, report: &dyn Fn(VirtualCameraStatus)) {
     report(VirtualCameraStatus::Waiting);
     let mut camera: Option<(driver::Camera, u32, u32)> = None;
+    let mut watch = driver::ReadWatch::new(Feed::Raw);
+    let mut reported = None;
     let mut bgr = Vec::new();
-    for frame in frames {
+    loop {
+        let reading = watch.reading();
+        tap.wanted
+            .store(camera.is_none() || reading, Ordering::Relaxed);
+        if let Some((_, width, height)) = camera
+            && reported != Some(reading)
+        {
+            reported = Some(reading);
+            report(if reading {
+                VirtualCameraStatus::Running {
+                    width,
+                    height,
+                    fps: 0,
+                }
+            } else {
+                VirtualCameraStatus::Ready
+            });
+        }
+        let frame = match frames.recv_timeout(READ_POLL) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let (width, height) = (frame.width & !3, frame.height & !3);
         if width == 0 || height == 0 {
             continue;
@@ -461,13 +530,10 @@ fn raw_writer(frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)
                 }
             }
             bgr.resize((width * height * 3) as usize, 0);
-            report(VirtualCameraStatus::Running {
-                width,
-                height,
-                fps: 0,
-            });
+            reported = None;
         }
-        if let Some((camera, ..)) = &camera
+        if reading
+            && let Some((camera, ..)) = &camera
             && rgba_to_bgr(
                 &frame.data,
                 frame.width as usize * 4,
@@ -479,17 +545,27 @@ fn raw_writer(frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)
             camera.send(&bgr);
         }
     }
+    tap.wanted.store(false, Ordering::Relaxed);
 }
 
 #[cfg(not(windows))]
 /// No virtual webcam on this system yet.
-fn scene_writer(_frames: &Receiver<Vec<u8>>, _fps: u32, report: &dyn Fn(VirtualCameraStatus)) {
+fn scene_writer(
+    _frames: &Receiver<Vec<u8>>,
+    _fps: u32,
+    _read: &AtomicBool,
+    report: &dyn Fn(VirtualCameraStatus),
+) {
     report(VirtualCameraStatus::Unsupported);
 }
 
 #[cfg(not(windows))]
 /// No virtual webcam on this system yet.
-fn raw_writer(_frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)) {
+fn raw_writer(
+    _frames: &Receiver<RgbaFrame>,
+    _tap: &FrameTap,
+    report: &dyn Fn(VirtualCameraStatus),
+) {
     report(VirtualCameraStatus::Unsupported);
 }
 
@@ -524,8 +600,14 @@ mod driver {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, HMODULE};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, FreeLibrary, HANDLE, HMODULE,
+    };
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Memory::{
+        FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW,
     };
@@ -644,6 +726,75 @@ mod driver {
             Ok(())
         } else {
             Err(format!("regsvr32: code {code}"))
+        }
+    }
+
+    /// Watches the count of frames the programs reading `feed`'s webcam asked for (kept by the
+    /// driver in `<name>/Reading`): someone reads while it moves.
+    pub struct ReadWatch {
+        /// Name of the shared count, null-terminated.
+        name: Vec<u16>,
+        /// The mapping and the count in it, once a reader created it.
+        view: Option<(HANDLE, *const i64)>,
+        /// The count last seen.
+        last: i64,
+        /// When the count last moved.
+        moved: Option<Instant>,
+    }
+
+    impl ReadWatch {
+        /// Watches `feed`'s webcam.
+        pub fn new(feed: Feed) -> Self {
+            Self {
+                name: wide(format!("{}/Reading", feed.name()).as_ref()),
+                view: None,
+                last: 0,
+                moved: None,
+            }
+        }
+
+        /// Whether a program asked for a frame within the last second. Readers ask at least
+        /// twice a second, even while no frame comes.
+        pub fn reading(&mut self) -> bool {
+            if self.view.is_none() {
+                // SAFETY: a valid null-terminated name.
+                let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, self.name.as_ptr()) };
+                if !mapping.is_null() {
+                    // SAFETY: `mapping` is open; the count is its first 8 bytes.
+                    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 8) };
+                    if view.Value.is_null() {
+                        // SAFETY: opened above.
+                        unsafe { CloseHandle(mapping) };
+                    } else {
+                        self.view = Some((mapping, view.Value.cast()));
+                    }
+                }
+            }
+            if let Some((_, count)) = self.view {
+                // SAFETY: mapped above; readers only increment it.
+                let now = unsafe { count.read_volatile() };
+                if now != self.last {
+                    self.last = now;
+                    self.moved = Some(Instant::now());
+                }
+            }
+            self.moved
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        }
+    }
+
+    impl Drop for ReadWatch {
+        /// Releases the shared count.
+        fn drop(&mut self) {
+            if let Some((mapping, count)) = self.view.take() {
+                // SAFETY: mapped and opened in `reading`, released once.
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: count.cast_mut().cast(),
+                    });
+                    CloseHandle(mapping);
+                }
+            }
         }
     }
 
