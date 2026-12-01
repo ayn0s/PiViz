@@ -20,7 +20,12 @@ PiViz's changes, so that its cameras never clash with each other or another soft
 - `src/softcam/softcam.cpp`: one CLSID per camera, `{4E85D5C2-1B15-470B-8B59-14BF90A1C22D}` and
   `{F22A11E5-92A6-4555-884F-9CA4C3DF6AC4}` (raw), and the name from `PivizIdentity.h`.
 - `src/softcamcore/DShowSoftcam.cpp`: the same name for the filter and its stream.
-- `src/softcamcore/FrameBuffer.cpp`: shared memory and mutex names under the camera's name.
+- `src/softcamcore/FrameBuffer.cpp`: shared memory and mutex names under the camera's name. And
+  a takeover: a program that opened the camera (a Stream Deck plugin, a video app left open)
+  keeps the shared memory alive after the sender is gone, and softcam then refused every new
+  sender until that program closed. A new sender now takes it over when no sender is alive
+  (deactivated, or its heartbeat stopped), keeping the frame counter so connected programs go
+  on receiving.
 - `src/softcam/softcam.vcxproj`: the release DLLs are `piviz-vcam.dll` (64-bit) and
   `piviz-vcam32.dll` (32-bit).
 

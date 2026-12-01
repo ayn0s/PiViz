@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <mutex> // lock_guard
+#include <utility> // make_pair
 
 
 namespace softcam {
@@ -54,6 +55,31 @@ FrameBuffer FrameBuffer::create(
 
     auto shmem_size = calcMemorySize((uint16_t)width, (uint16_t)height);
     fb.m_shmem = SharedMemory::create(SharedMemoryName, shmem_size);
+    bool taken_over = false;
+    if (!fb.m_shmem)
+    {
+        // PiViz: a program that opened the camera keeps the shared memory alive after its sender
+        // is gone, which would block every new sender until that program closes. Take it over
+        // when it is large enough and no sender is alive: deactivated, or its heartbeat stopped.
+        auto existing = SharedMemory::open(SharedMemoryName);
+        if (existing && existing.size() >= shmem_size)
+        {
+            auto old = static_cast<Header*>(existing.get());
+            auto beat = [&]()
+            {
+                std::lock_guard<NamedMutex> lock(fb.m_mutex);
+                return std::make_pair(old->m_is_active, old->m_watchdog_sender_heartbeat);
+            };
+            auto before = beat();
+            Timer::sleep(WATCHDOG_HEARTBEAT_INTERVAL * 5);
+            auto after = beat();
+            if (!after.first || after.second == before.second)
+            {
+                fb.m_shmem = existing;
+                taken_over = true;
+            }
+        }
+    }
     if (fb.m_shmem)
     {
         std::lock_guard<NamedMutex> lock(fb.m_mutex);
@@ -64,10 +90,15 @@ FrameBuffer FrameBuffer::create(
         frame->m_height = (uint16_t)height;
         frame->m_framerate = framerate;
         frame->m_is_active = 1;
-        frame->m_connected_min_version = 0;
-        frame->m_watchdog_sender_heartbeat = 0;
-        frame->m_watchdog_receiver_heartbeat = 0;
-        frame->m_frame_counter = 0;
+        // PiViz: on a takeover, the receivers already connected stay connected, and the frame
+        // counter goes on, so they see the next frames as new.
+        if (!taken_over)
+        {
+            frame->m_connected_min_version = 0;
+            frame->m_watchdog_sender_heartbeat = 0;
+            frame->m_watchdog_receiver_heartbeat = 0;
+            frame->m_frame_counter = 0;
+        }
 
         auto mutex = fb.m_mutex;
         fb.m_sender_watchdog = Watchdog::createHeartbeat(
