@@ -5,8 +5,9 @@
 //! To add a language: add `locales/<code>.json` and a `Language` variant below.
 
 use crate::audio::SoundFontState;
+use crate::keydetect::DetectError;
 use crate::midi_live::MidiStatus;
-use crate::webcam::{PropertiesError, WebcamStatus};
+use crate::webcam::{DetectState, PropertiesError, WebcamStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -150,6 +151,27 @@ impl Tr {
             WebcamStatus::Failed(e) => self.trf("camera.status.failed", &[("error", e)]),
             WebcamStatus::Lost => self.tr("camera.status.lost").to_owned(),
         }
+    }
+
+    /// Progress or result of the automatic placement of the camera points; `None` before any.
+    pub fn detect_status(self, state: &DetectState) -> Option<String> {
+        Some(match state {
+            DetectState::Idle => return None,
+            DetectState::Running => self.tr("camera.detect.running").to_owned(),
+            DetectState::Found(found) => self.trf(
+                "camera.detect.found",
+                &[("count", &found.keys.len().to_string())],
+            ),
+            DetectState::Failed(DetectError::FrameMissing) => {
+                self.tr("camera.detect.no_frame").to_owned()
+            }
+            DetectState::Failed(DetectError::TooFewKeys(count)) => {
+                self.trf("camera.detect.no_keys", &[("count", &count.to_string())])
+            }
+            DetectState::Failed(DetectError::NotAKeyboard) => {
+                self.tr("camera.detect.no_pattern").to_owned()
+            }
+        })
     }
 
     // Only the Windows camera settings window can fail.

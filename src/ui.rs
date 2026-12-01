@@ -12,7 +12,7 @@ use crate::midi_live::{LiveCmd, MidiLive};
 use crate::persist::{Library, Session};
 use crate::settings::{Background, Settings};
 use crate::shared::LoadSoundFont;
-use crate::webcam::{self, Calibration, CameraMode, Corners, Webcam};
+use crate::webcam::{self, Calibration, CameraMode, Corners, DetectState, Webcam};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
@@ -199,7 +199,32 @@ fn panel(
     }
     if calibration.active {
         let t = Tr::new(state.settings.language);
-        calibration_overlay(ctx, t, &state, &mut session.camera_points, &mut calibration);
+        let action =
+            calibration_overlay(ctx, t, &state, &mut session.camera_points, &mut calibration);
+        if let Some(DetectAction::Start) = action {
+            calibration.placing = None;
+            state.webcam.detect(session.camera_points);
+        }
+        let current = session.camera_points;
+        let size = state.webcam.size_or(Vec2::ONE);
+        let found = match &mut state.webcam.detection {
+            DetectState::Found(found) => Some(found),
+            _ => None,
+        };
+        let adjusted = match action {
+            Some(DetectAction::Shift(octaves)) => found.and_then(|f| f.shift(octaves, &current)),
+            Some(DetectAction::MoveKey(index, to)) => {
+                found.and_then(|f| f.move_key(index, to, &current))
+            }
+            Some(DetectAction::Tilt(degrees)) => {
+                Some(webcam::tilt(&current, degrees.to_radians(), size))
+            }
+            Some(DetectAction::Stretch(factor)) => Some(webcam::stretch(&current, factor, size)),
+            Some(DetectAction::Start) | None => None,
+        };
+        if let Some(points) = adjusted {
+            session.camera_points = points;
+        }
     }
     if !state.settings.show_panel {
         state.session.set_if_neq(session);
@@ -586,15 +611,39 @@ fn camera_section(
     }
 }
 
+/// What the calibration overlay asks for the automatic placement.
+#[derive(Clone, Copy)]
+enum DetectAction {
+    /// Look for the keyboard.
+    Start,
+    /// Move the keys found by this many octaves.
+    Shift(i32),
+    /// Turn the sides of the grid by this many degrees, clockwise.
+    Tilt(f32),
+    /// Make the grid this many times taller.
+    Stretch(f32),
+    /// Move this key found (index among the keys) to this point of the picture.
+    MoveKey(usize, Vec2),
+}
+
+/// Degrees turned by one click on the tilt buttons.
+const TILT_STEP: f32 = 2.0;
+
+/// Height change of one click on the height buttons.
+const STRETCH_STEP: f32 = 1.1;
+
 /// Handles on the reference points over the camera image: click the four points in order, or
-/// drag them. A grid shows the whole scene through the projection.
+/// drag them, or have them found automatically. A grid shows the whole scene through the
+/// projection.
 fn calibration_overlay(
     ctx: &egui::Context,
     t: Tr,
     state: &PanelState,
     corners: &mut Corners,
     calibration: &mut Calibration,
-) {
+) -> Option<DetectAction> {
+    let mut action = None;
+    let detection = &state.webcam.detection;
     let screen = ctx.content_rect();
     let window = Vec2::new(screen.width(), screen.height());
     let fit = webcam::fit_rect(window, state.webcam.size_or(window));
@@ -603,9 +652,10 @@ fn calibration_overlay(
         let q = origin + p * fit.size();
         egui::pos2(q.x, q.y)
     };
+    // Points may lie off the picture: the ends of the 88 keys when fewer are filmed.
     let to_camera = |p: egui::Pos2| {
         ((Vec2::new(p.x, p.y) - origin) / fit.size())
-            .clamp(Vec2::ZERO, Vec2::ONE)
+            .clamp(Vec2::splat(-1.0), Vec2::splat(2.0))
             .to_array()
     };
     let accent = egui::Color32::from_rgb(255, 196, 64);
@@ -632,6 +682,26 @@ fn calibration_overlay(
                 && let Some(h) = webcam::scene_to_camera(&state.layout, corners)
             {
                 scene_grid(ui.painter(), &h, &state.layout, &to_screen, accent);
+            }
+            if let DetectState::Found(found) = detection {
+                let found_color = egui::Color32::from_rgb(64, 220, 255);
+                for (i, key) in found.keys.iter().enumerate() {
+                    let center = to_screen(*key);
+                    let rect = egui::Rect::from_center_size(center, egui::vec2(14.0, 14.0));
+                    let response = ui
+                        .interact(rect, ui.id().with(("key", i)), egui::Sense::drag())
+                        .on_hover_text(t.tr("camera.key_hint"));
+                    if response.dragged() && response.drag_delta() != egui::Vec2::ZERO {
+                        let to = Vec2::from(to_camera(center + response.drag_delta()));
+                        action = Some(DetectAction::MoveKey(i, to));
+                    }
+                    let active = response.hovered() || response.dragged();
+                    let painter = ui.painter();
+                    painter.circle_filled(center, if active { 6.0 } else { 4.0 }, found_color);
+                    if active {
+                        painter.circle_stroke(center, 9.0, egui::Stroke::new(1.5, found_color));
+                    }
+                }
             }
             let edge = egui::Stroke::new(2.0, accent);
             for pair in points.windows(2) {
@@ -690,6 +760,49 @@ fn calibration_overlay(
                     }
                 }
                 ui.horizontal(|ui| {
+                    let running = matches!(detection, DetectState::Running);
+                    if ui
+                        .add_enabled(!running, egui::Button::new(t.tr("camera.detect")))
+                        .on_hover_text(t.tr("camera.detect_hint"))
+                        .clicked()
+                    {
+                        action = Some(DetectAction::Start);
+                    }
+                    if let DetectState::Found(found) = detection {
+                        let shift =
+                            |octaves| (DetectAction::Shift(octaves), found.can_shift(octaves));
+                        let octaves = [
+                            ("camera.octave_down", shift(-1)),
+                            ("camera.octave_up", shift(1)),
+                        ];
+                        action = step_buttons(ui, t, "camera.octave_hint", octaves).or(action);
+                    }
+                });
+                if calibration.placing.is_none() {
+                    ui.horizontal(|ui| {
+                        let tilts = [
+                            ("camera.tilt_left", (DetectAction::Tilt(-TILT_STEP), true)),
+                            ("camera.tilt_right", (DetectAction::Tilt(TILT_STEP), true)),
+                        ];
+                        action = step_buttons(ui, t, "camera.tilt_hint", tilts).or(action);
+                        ui.separator();
+                        let heights = [
+                            (
+                                "camera.height_down",
+                                (DetectAction::Stretch(1.0 / STRETCH_STEP), true),
+                            ),
+                            (
+                                "camera.height_up",
+                                (DetectAction::Stretch(STRETCH_STEP), true),
+                            ),
+                        ];
+                        action = step_buttons(ui, t, "camera.height_hint", heights).or(action);
+                    });
+                }
+                if let Some(status) = t.detect_status(detection) {
+                    ui.small(status);
+                }
+                ui.horizontal(|ui| {
                     if ui.button(t.tr("camera.restart")).clicked() {
                         calibration.placing = Some(0);
                     }
@@ -699,6 +812,28 @@ fn calibration_overlay(
                 });
             });
         });
+    action
+}
+
+/// A pair of buttons sharing the hint `hint`, each with its label key, action and whether it is
+/// enabled; returns the action of the one clicked.
+fn step_buttons(
+    ui: &mut egui::Ui,
+    t: Tr,
+    hint: &str,
+    buttons: [(&str, (DetectAction, bool)); 2],
+) -> Option<DetectAction> {
+    let mut clicked = None;
+    for (key, (action, enabled)) in buttons {
+        if ui
+            .add_enabled(enabled, egui::Button::new(t.tr(key)))
+            .on_hover_text(t.tr(hint))
+            .clicked()
+        {
+            clicked = Some(action);
+        }
+    }
+    clicked
 }
 
 /// The whole scene as seen through the projection: one column per white key (octaves, starting

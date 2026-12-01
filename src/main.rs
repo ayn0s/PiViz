@@ -14,7 +14,7 @@
 //! | Frame structure | [`shared`] |
 //! | Input and sound | [`midi_live`], [`audio`] |
 //! | Visuals | [`keyboard`] (screen [`Layout`](keyboard::Layout)), [`notes`], [`effects`], [`draw`], [`compose`] |
-//! | Camera mode | [`webcam`], [`homography`], `camera_properties` (Windows) |
+//! | Camera mode | [`webcam`], [`homography`], [`keydetect`], `camera_properties` (Windows) |
 //! | Settings and interface | [`settings`], [`persist`], [`colors`], [`i18n`], [`ui`], [`api`] |
 //! | Platform | [`frame_limit`], [`icon`], [`resize_fix`] |
 //!
@@ -49,6 +49,7 @@ mod homography;
 mod i18n;
 mod icon;
 mod keyboard;
+mod keydetect;
 mod midi_live;
 mod notes;
 mod persist;

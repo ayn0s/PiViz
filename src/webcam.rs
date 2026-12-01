@@ -7,6 +7,7 @@
 
 use crate::homography;
 use crate::keyboard::Layout;
+use crate::keydetect::{self, DetectError, Detection};
 use crate::persist::Session;
 use crate::settings::{Background, Settings};
 use crate::shared::Frame;
@@ -43,7 +44,7 @@ pub type Corners = [[f32; 2]; 4];
 pub const DEFAULT_CORNERS: Corners = [[0.13, 0.42], [0.87, 0.42], [0.9, 0.62], [0.1, 0.62]];
 
 /// Height of points 1 and 2 above the flame line, as a fraction of the rising area.
-const REFERENCE_HEIGHT: f32 = 0.25;
+pub const REFERENCE_HEIGHT: f32 = 0.25;
 
 #[derive(Clone, Debug, PartialEq)]
 /// State of the camera, shown in the panel.
@@ -206,6 +207,8 @@ pub struct Webcam {
     /// Why the settings window could not be shown, last time.
     #[cfg_attr(not(windows), allow(dead_code))] // Only the Windows settings window uses it.
     pub properties_error: Option<PropertiesError>,
+    /// Automatic placement of the reference points.
+    pub detection: DetectState,
     /// The device and format the worker was last asked to open.
     opened: Option<(String, Option<CameraMode>)>,
     /// Commands to the capture thread.
@@ -253,10 +256,32 @@ impl Webcam {
         }
     }
 
+    /// Looks for the keyboard in the next frame, on its own thread; `current` are the reference
+    /// points in use. The result arrives as [`DetectState::Found`] (the session's points are then
+    /// already moved) or [`DetectState::Failed`].
+    pub fn detect(&mut self, current: Corners) {
+        self.detection = DetectState::Running;
+        let _ = self.cmds.send(Cmd::Detect(current));
+    }
+
     /// The camera's aspect, or the window's while no frame has arrived.
     pub fn size_or(&self, fallback: Vec2) -> Vec2 {
         self.size.map_or(fallback, |s| s.as_vec2())
     }
+}
+
+/// Automatic placement of the reference points, for the panel.
+#[derive(Clone, Debug, Default)]
+pub enum DetectState {
+    /// Not asked for.
+    #[default]
+    Idle,
+    /// Waiting for a frame, or looking at it.
+    Running,
+    /// A keyboard was found and the points moved there.
+    Found(Detection),
+    /// No keyboard found.
+    Failed(DetectError),
 }
 
 /// Corner placement in progress (camera background only).
@@ -284,6 +309,8 @@ enum Cmd {
     Open(String, Option<CameraMode>),
     /// Close the camera.
     Close,
+    /// Look for the keyboard in the next frame; the reference points in use.
+    Detect(Corners),
 }
 
 /// Reports to Bevy.
@@ -301,6 +328,8 @@ enum Event {
     /// The driver's settings window closed, or could not open.
     #[cfg_attr(not(windows), allow(dead_code))]
     PropertiesClosed(Option<PropertiesError>),
+    /// The keyboard detection is over.
+    Detected(Result<Detection, DetectError>),
 }
 
 /// A decoded frame.
@@ -357,6 +386,7 @@ impl Plugin for WebcamPlugin {
             generation: 0,
             properties_open: false,
             properties_error: None,
+            detection: DetectState::Idle,
             opened: None,
             cmds,
             events,
@@ -407,6 +437,11 @@ fn receive_events(
                 webcam.properties_open = false;
                 webcam.properties_error = error;
             }
+            Event::Detected(Ok(found)) => {
+                session.camera_points = found.corners;
+                webcam.detection = DetectState::Found(found);
+            }
+            Event::Detected(Err(error)) => webcam.detection = DetectState::Failed(error),
             Event::Size(size) => {
                 let _ = images.insert(&webcam.image, rgba_image(size.x, size.y, None));
                 webcam.size = Some(size);
@@ -520,6 +555,36 @@ pub fn camera_to_scene(layout: &Layout, corners: &Corners) -> Option<Mat3> {
     homography::from_quads(corners.map(Vec2::from), reference_quad(layout))
 }
 
+/// Turns the sides of the grid by `angle` radians (clockwise on the picture) around points 3 and
+/// 4, which stay on the keyboard. `size` is the picture size, so angles are true on screen.
+pub fn tilt(corners: &Corners, angle: f32, size: Vec2) -> Corners {
+    let turn = Vec2::from_angle(angle);
+    reshape(corners, size, |side| turn.rotate(side))
+}
+
+/// Moves points 1 and 2 along their sides, `factor` times as far from points 3 and 4: a taller
+/// (above 1) or shorter grid on the same keyboard edge.
+pub fn stretch(corners: &Corners, factor: f32, size: Vec2) -> Corners {
+    reshape(corners, size, |side| side * factor)
+}
+
+/// Changes the sides of the grid (from points 4 to 1 and 3 to 2, in pixels) with `change`,
+/// points 3 and 4 staying on the keyboard.
+///
+/// Point 1 follows its changed side; point 2 goes where its changed side meets the line from
+/// point 1 toward the vanishing point of the keyboard edge (4 → 3), so the keys keep their
+/// spacing along the edge.
+fn reshape(corners: &Corners, size: Vec2, change: impl Fn(Vec2) -> Vec2) -> Corners {
+    let [top_left, top_right, right, left] = corners.map(|c| Vec2::from(c) * size);
+    let (rise_left, rise_right) = (change(top_left - left), change(top_right - right));
+    let new_left = left + rise_left;
+    let toward = homography::intersect(left, right - left, top_left, top_right - top_left)
+        .map_or(right - left, |v| v - new_left);
+    let new_right =
+        homography::ray_hit(new_left, toward, right, rise_right).unwrap_or(right + rise_right);
+    [new_left, new_right, right, left].map(|p| (p / size).to_array())
+}
+
 // ---- Worker thread ----
 
 /// The capture thread: runs commands, then while a camera is open reads, decodes and publishes
@@ -530,8 +595,13 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
     let mut failures = 0;
     let mut size = None;
     let mut meter = RateMeter::new();
+    // Reference points of a detection waiting for the next frame.
+    let mut detect: Option<Corners> = None;
     let status = |s| {
         let _ = events.send(Event::Status(s));
+    };
+    let no_frame = || {
+        let _ = events.send(Event::Detected(Err(DetectError::FrameMissing)));
     };
     loop {
         // Block while idle; poll between frames while streaming.
@@ -552,6 +622,9 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
                 let _ = events.send(Event::Devices(names(&list_devices())));
             }
             Some(Cmd::Open(name, mode)) => {
+                if detect.take().is_some() {
+                    no_frame();
+                }
                 close(&mut camera, latest);
                 size = None;
                 status(WebcamStatus::Opening(name.clone()));
@@ -572,8 +645,18 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
                 }
             }
             Some(Cmd::Close) => {
+                if detect.take().is_some() {
+                    no_frame();
+                }
                 close(&mut camera, latest);
                 status(WebcamStatus::Off);
+            }
+            Some(Cmd::Detect(current)) => {
+                if camera.is_some() {
+                    detect = Some(current);
+                } else {
+                    no_frame();
+                }
             }
             None => {}
         }
@@ -593,6 +676,9 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
                         size = Some(frame_size);
                         let _ = events.send(Event::Size(frame_size));
                     }
+                    if let Some(current) = detect.take() {
+                        spawn_detection(&frame, current, events);
+                    }
                     if let Ok(mut slot) = latest.lock() {
                         *slot = Some(frame);
                     }
@@ -600,10 +686,28 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
                 None => failures += 1,
             }
             if failures > 30 {
+                if detect.take().is_some() {
+                    no_frame();
+                }
                 close(&mut camera, latest);
                 status(WebcamStatus::Lost);
             }
         }
+    }
+}
+
+/// Runs the keyboard detection on a copy of `frame`, on its own thread so capture goes on.
+fn spawn_detection(frame: &RgbaFrame, current: Corners, events: &Sender<Event>) {
+    let (width, height, data) = (frame.width, frame.height, frame.data.clone());
+    let sender = events.clone();
+    let spawned = std::thread::Builder::new()
+        .name("keydetect".into())
+        .spawn(move || {
+            let result = keydetect::detect(width, height, &data, &current);
+            let _ = sender.send(Event::Detected(result));
+        });
+    if spawned.is_err() {
+        let _ = events.send(Event::Detected(Err(DetectError::FrameMissing)));
     }
 }
 
@@ -747,6 +851,33 @@ fn decode(buffer: &Buffer) -> Option<RgbaFrame> {
 mod tests {
     use super::*;
     use nokhwa::utils::Resolution;
+
+    #[test]
+    fn tilting_keeps_the_keyboard_edge_and_turns_back() {
+        let size = Vec2::new(1920.0, 1080.0);
+        let corners = [[0.15, 0.1], [0.7, 0.62], [0.7, 0.74], [0.15, 0.19]];
+        let tilted = tilt(&corners, 0.1, size);
+        assert_eq!(tilted[2..], corners[2..]);
+        // Point 1 moved right: the grid leans clockwise.
+        assert!(tilted[0][0] > corners[0][0]);
+        let back = tilt(&tilted, -0.1, size);
+        for (a, b) in back.iter().zip(&corners) {
+            assert!(Vec2::from(*a).distance(Vec2::from(*b)) < 1e-4, "{back:?}");
+        }
+    }
+
+    #[test]
+    fn stretching_keeps_the_keyboard_edge_and_shrinks_back() {
+        let size = Vec2::new(1920.0, 1080.0);
+        let corners = [[0.15, 0.1], [0.7, 0.62], [0.7, 0.74], [0.15, 0.19]];
+        let taller = stretch(&corners, 1.5, size);
+        assert_eq!(taller[2..], corners[2..]);
+        assert!(taller[0][1] < corners[0][1] && taller[1][1] < corners[1][1]);
+        let back = stretch(&taller, 1.0 / 1.5, size);
+        for (a, b) in back.iter().zip(&corners) {
+            assert!(Vec2::from(*a).distance(Vec2::from(*b)) < 1e-4, "{back:?}");
+        }
+    }
 
     #[test]
     fn prefers_smooth_1080p_mjpeg() {

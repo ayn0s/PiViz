@@ -5,14 +5,17 @@ use bevy::math::{DMat3, DVec3, Mat3, Vec2};
 /// The homography mapping each `from[i]` to `to[i]`, or `None` for a degenerate quad.
 pub fn from_quads(from: [Vec2; 4], to: [Vec2; 4]) -> Option<Mat3> {
     // h33 = 1; each pair gives two linear equations in the 8 other coefficients.
-    let mut a = [[0.0f64; 9]; 8];
+    let mut a = [[0.0f64; 8]; 8];
+    let mut b = [0.0f64; 8];
     for (i, (p, q)) in from.iter().zip(&to).enumerate() {
         let (x, y) = (f64::from(p.x), f64::from(p.y));
         let (u, v) = (f64::from(q.x), f64::from(q.y));
-        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
-        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y];
+        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y];
+        b[2 * i] = u;
+        b[2 * i + 1] = v;
     }
-    let h = solve(a)?;
+    let h = solve(a, b)?;
     let m = DMat3::from_cols(
         DVec3::new(h[0], h[3], h[6]),
         DVec3::new(h[1], h[4], h[7]),
@@ -51,25 +54,46 @@ pub fn clip_segment(h: &Mat3, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
     Some((apply(h, a2)?, apply(h, b2)?))
 }
 
-/// Gaussian elimination with partial pivoting on an 8x8 augmented system.
-fn solve(mut a: [[f64; 9]; 8]) -> Option<[f64; 8]> {
-    for col in 0..8 {
-        let pivot = (col..8).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+/// Where the lines through `p` along `d` and through `q` along `e` cross; `None` when parallel.
+pub fn intersect(p: Vec2, d: Vec2, q: Vec2, e: Vec2) -> Option<Vec2> {
+    let cross = d.perp_dot(e);
+    if cross.abs() < 1e-6 * d.length() * e.length() {
+        return None;
+    }
+    let p = p + d * ((q - p).perp_dot(e) / cross);
+    p.is_finite().then_some(p)
+}
+
+/// Where the line through `p` along `d` meets the ray from `q` along `e`; `None` when it misses.
+pub fn ray_hit(p: Vec2, d: Vec2, q: Vec2, e: Vec2) -> Option<Vec2> {
+    intersect(p, d, q, e).filter(|hit| (*hit - q).dot(e) > 0.0)
+}
+
+/// Solves `a·x = b` by Gaussian elimination with partial pivoting; `None` for a singular system.
+pub fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
+    for col in 0..N {
+        let pivot = (col..N).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[pivot][col].abs() < 1e-12 {
             return None;
         }
         a.swap(col, pivot);
-        let pivot_row = a[col];
-        for (i, row) in a.iter_mut().enumerate() {
-            if i != col {
-                let k = row[col] / pivot_row[col];
-                for (x, p) in row.iter_mut().zip(pivot_row).skip(col) {
-                    *x -= k * p;
-                }
+        b.swap(col, pivot);
+        let (top, rest) = a.split_at_mut(col + 1);
+        let pivot_row = &top[col];
+        for (offset, row) in rest.iter_mut().enumerate() {
+            let f = row[col] / pivot_row[col];
+            for (x, p) in row.iter_mut().zip(pivot_row).skip(col) {
+                *x -= f * p;
             }
+            b[col + 1 + offset] -= f * b[col];
         }
     }
-    Some(std::array::from_fn(|i| a[i][8] / a[i][i]))
+    let mut x = [0.0; N];
+    for row in (0..N).rev() {
+        let sum: f64 = (row + 1..N).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - sum) / a[row][row];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 #[cfg(test)]

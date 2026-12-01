@@ -72,6 +72,12 @@ Choose the **camera** background, then **Place the keyboard**: drag points 3 and
 the flame line, on the far edge of your keyboard, and points 1 and 2 a little above them to set
 the perspective. A grid shows the result live.
 
+Or let PiViz find the keyboard: **Auto detect** looks for the black keys in the camera
+image and places the four points for you, even when only part of the keyboard is filmed. The keys
+found show as blue dots; drag any that are off onto the far end of its black key and the grid
+follows. If the grid's Cs do not fall on your Cs, use **Octave −/+**. **Tilt −/+** turns the
+grid around the keyboard edge, and **Height −/+** makes it taller or shorter.
+
 The **Format** list picks the camera's resolution and frame rate. On Windows, **Camera
 settings…** opens the driver's own settings (exposure, focus, white balance). If the camera
 delivers fewer frames than expected, turn auto exposure off there.
