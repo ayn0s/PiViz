@@ -218,6 +218,8 @@ pub struct Webcam {
     #[cfg_attr(not(windows), allow(dead_code))] // Only the Windows settings window uses it.
     /// For the settings window thread to report when it closes.
     event_tx: Sender<Event>,
+    /// Copies of the captured frames, for whoever sets a sender in it.
+    pub tap: FrameTap,
 }
 
 /// The newest decoded frame, shared by the worker thread and the render world.
@@ -333,14 +335,19 @@ enum Event {
 }
 
 /// A decoded frame.
-struct RgbaFrame {
+#[derive(Clone)]
+pub struct RgbaFrame {
     /// Width, in pixels.
-    width: u32,
+    pub width: u32,
     /// Height, in pixels.
-    height: u32,
-    /// RGBA, 4 bytes per pixel.
-    data: Vec<u8>,
+    pub height: u32,
+    /// RGBA, 4 bytes per pixel, rows packed.
+    pub data: Vec<u8>,
 }
+
+/// Where the capture thread also sends a copy of each frame, while something wants them (the raw
+/// virtual webcam, see [`crate::virtual_camera`]).
+pub type FrameTap = Arc<Mutex<Option<Sender<RgbaFrame>>>>;
 
 /// The camera background: capture thread, texture upload, projection.
 pub struct WebcamPlugin;
@@ -351,11 +358,13 @@ impl Plugin for WebcamPlugin {
         let (event_tx, events) = crossbeam_channel::unbounded();
         let latest = LatestFrame(Arc::new(Mutex::new(None)));
         let worker_latest = latest.clone();
+        let tap = FrameTap::default();
+        let worker_tap = tap.clone();
         std::thread::Builder::new()
             .name("webcam".into())
             .spawn({
                 let event_tx = event_tx.clone();
-                move || worker(&cmd_rx, &event_tx, &worker_latest.0)
+                move || worker(&cmd_rx, &event_tx, &worker_latest.0, &worker_tap)
             })
             .expect("cannot start the webcam thread");
         let _ = cmds.send(Cmd::Refresh);
@@ -391,6 +400,7 @@ impl Plugin for WebcamPlugin {
             cmds,
             events,
             event_tx,
+            tap,
         })
         .init_resource::<Calibration>()
         .add_systems(
@@ -463,9 +473,10 @@ fn receive_events(
     }
 }
 
-/// The camera runs only with the camera background: the remembered device, else the first one.
+/// The camera runs with the camera background, or while the raw virtual webcam passes it on: the
+/// remembered device, else the first one.
 fn follow_settings(settings: Res<Settings>, session: Res<Session>, mut webcam: ResMut<Webcam>) {
-    let wanted = (settings.background == Background::Camera)
+    let wanted = (settings.background == Background::Camera || session.raw_camera)
         .then(|| {
             session
                 .camera
@@ -590,7 +601,12 @@ fn reshape(corners: &Corners, size: Vec2, change: impl Fn(Vec2) -> Vec2) -> Corn
 /// The capture thread: runs commands, then while a camera is open reads, decodes and publishes
 /// frames, measuring the rate. After 30 failed frames in a row, closes the camera and reports it
 /// lost.
-fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<RgbaFrame>>) {
+fn worker(
+    cmds: &Receiver<Cmd>,
+    events: &Sender<Event>,
+    latest: &Mutex<Option<RgbaFrame>>,
+    tap: &FrameTap,
+) {
     let mut camera: Option<Camera> = None;
     let mut failures = 0;
     let mut size = None;
@@ -678,6 +694,11 @@ fn worker(cmds: &Receiver<Cmd>, events: &Sender<Event>, latest: &Mutex<Option<Rg
                     }
                     if let Some(current) = detect.take() {
                         spawn_detection(&frame, current, events);
+                    }
+                    if let Ok(tap) = tap.lock()
+                        && let Some(sender) = tap.as_ref()
+                    {
+                        let _ = sender.try_send(frame.clone());
                     }
                     if let Ok(mut slot) = latest.lock() {
                         *slot = Some(frame);

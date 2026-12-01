@@ -1,11 +1,11 @@
 //! The 88-key keyboard: layout computed from the window size, key sprites and their lighting.
 
 use crate::colors::Palette;
+use crate::compose::Canvas;
 use crate::effects::make_texture;
 use crate::settings::{Background, Settings, glow};
 use crate::shared::{FIRST_KEY, Frame, KeyLights, LAST_KEY, is_black};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 
 /// White keys on an 88-key piano.
 const WHITE_KEYS: f32 = 52.0;
@@ -163,14 +163,10 @@ impl Plugin for KeyboardPlugin {
     }
 }
 
-/// Rebuilds the [`Layout`] when the window size or the keyboard mode changes (the keyboard is never
+/// Rebuilds the [`Layout`] when the canvas size or the keyboard mode changes (the keyboard is never
 /// shown on the camera background).
-fn update_layout(
-    window: Single<&Window, With<PrimaryWindow>>,
-    settings: Res<Settings>,
-    mut layout: ResMut<Layout>,
-) {
-    let (w, h) = (window.width(), window.height());
+fn update_layout(canvas: Res<Canvas>, settings: Res<Settings>, mut layout: ResMut<Layout>) {
+    let (w, h) = (canvas.size.x, canvas.size.y);
     // Over the camera, the scene is laid out as without a keyboard: margins to fade out in, and
     // flames mirrored below the line.
     let keyboard = settings.show_keyboard && settings.background != Background::Camera;

@@ -1,3 +1,9 @@
 /target
 /result
+# Build output of the virtual camera driver (virtualcam/build.ps1).
+/virtualcam/softcam/dist
+/virtualcam/softcam/x64
+/virtualcam/softcam/Win32
+/virtualcam/softcam/src/*/x64
+/virtualcam/softcam/src/*/Win32
 *.sf2

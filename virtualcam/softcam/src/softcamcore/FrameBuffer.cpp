@@ -1,4 +1,5 @@
 #include "FrameBuffer.h"
+#include "PivizIdentity.h"
 
 #include <windows.h>
 #include <mutex> // lock_guard
@@ -7,8 +8,8 @@
 namespace softcam {
 
 
-const char NamedMutexName[] = "DirectShow Softcam/NamedMutex";
-const char SharedMemoryName[] = "DirectShow Softcam/SharedMemory";
+const char NamedMutexName[] = PIVIZ_CAMERA_NAME "/NamedMutex";
+const char SharedMemoryName[] = PIVIZ_CAMERA_NAME "/SharedMemory";
 const uint8_t ProtocolVersion = 2;
 
 

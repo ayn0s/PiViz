@@ -29,7 +29,17 @@ tungstenite = "0.30"
 
 # Lets the GUI-subsystem release build print to the terminal it was started from.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    # The virtual camera driver: loading it, finding it in the registry, registering it as
+    # administrator.
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # The camera driver's settings window (DirectShow property pages).
 windows = { version = "0.62", features = [
     "Win32_Foundation",

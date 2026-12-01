@@ -5,18 +5,26 @@
 
 #include <softcamcore/DShowSoftcam.h>
 #include <softcamcore/SenderAPI.h>
+#include <softcamcore/PivizIdentity.h>
 
 
-// {AEF3B972-5FA5-4647-9571-358EB472BC9E}
+// PiViz: its own CLSIDs, so its cameras never clash with softcam or each other.
+#ifdef PIVIZ_CAMERA_RAW
+// {F22A11E5-92A6-4555-884F-9CA4C3DF6AC4}
 DEFINE_GUID(CLSID_DShowSoftcam,
-0xaef3b972, 0x5fa5, 0x4647, 0x95, 0x71, 0x35, 0x8e, 0xb4, 0x72, 0xbc, 0x9e);
+0xf22a11e5, 0x92a6, 0x4555, 0x88, 0x4f, 0x9c, 0xa4, 0xc3, 0xdf, 0x6a, 0xc4);
+#else
+// {4E85D5C2-1B15-470B-8B59-14BF90A1C22D}
+DEFINE_GUID(CLSID_DShowSoftcam,
+0x4e85d5c2, 0x1b15, 0x470b, 0x8b, 0x59, 0x14, 0xbf, 0x90, 0xa1, 0xc2, 0x2d);
+#endif
 
 
 namespace {
 
 // Setup data
 
-const wchar_t FILTER_NAME[] = L"DirectShow Softcam";
+const wchar_t FILTER_NAME[] = PIVIZ_WIDE(PIVIZ_CAMERA_NAME);
 const GUID &FILTER_CLASSID = CLSID_DShowSoftcam;
 
 const AMOVIESETUP_MEDIATYPE s_pin_types[] =

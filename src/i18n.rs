@@ -7,6 +7,7 @@
 use crate::audio::SoundFontState;
 use crate::keydetect::DetectError;
 use crate::midi_live::MidiStatus;
+use crate::virtual_camera::{self, Feed, VirtualCameraStatus};
 use crate::webcam::{DetectState, PropertiesError, WebcamStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -151,6 +152,34 @@ impl Tr {
             WebcamStatus::Failed(e) => self.trf("camera.status.failed", &[("error", e)]),
             WebcamStatus::Lost => self.tr("camera.status.lost").to_owned(),
         }
+    }
+
+    /// State of a virtual webcam; `None` while it is off.
+    pub fn virtual_camera_status(self, feed: Feed, status: &VirtualCameraStatus) -> Option<String> {
+        Some(match status {
+            VirtualCameraStatus::Off => return None,
+            VirtualCameraStatus::Waiting => self.tr("vcam.waiting").to_owned(),
+            VirtualCameraStatus::Running { width, height } => {
+                let size = [
+                    ("width", width.to_string()),
+                    ("height", height.to_string()),
+                    ("fps", virtual_camera::FPS.to_string()),
+                ];
+                let args: Vec<(&str, &str)> = size.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let key = match feed {
+                    Feed::Scene => "vcam.running",
+                    Feed::Raw => "vcam.raw_running",
+                };
+                self.trf(key, &args)
+            }
+            VirtualCameraStatus::NotInstalled => self.tr("vcam.not_installed").to_owned(),
+            VirtualCameraStatus::DriverMissing(file) => {
+                self.trf("vcam.driver_missing", &[("file", file)])
+            }
+            VirtualCameraStatus::InUse => self.tr("vcam.in_use").to_owned(),
+            VirtualCameraStatus::Failed(error) => self.trf("vcam.failed", &[("error", error)]),
+            VirtualCameraStatus::Unsupported => self.tr("vcam.unsupported").to_owned(),
+        })
     }
 
     /// Progress or result of the automatic placement of the camera points; `None` before any.

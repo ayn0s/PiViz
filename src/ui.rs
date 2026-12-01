@@ -5,6 +5,7 @@ use crate::audio::{AudioHandle, SoundFontState, SoundFontStatus};
 use crate::colors::{
     ColorScheme, MAX_GRADIENT_STOPS, NoteColoring, Rgb, builtin_presets, sample_gradient,
 };
+use crate::compose::Canvas;
 use crate::homography;
 use crate::i18n::{Language, Tr};
 use crate::keyboard::Layout;
@@ -12,6 +13,7 @@ use crate::midi_live::{LiveCmd, MidiLive};
 use crate::persist::{Library, Session};
 use crate::settings::{Background, Settings};
 use crate::shared::LoadSoundFont;
+use crate::virtual_camera::{Feed, VirtualCamera};
 use crate::webcam::{self, Calibration, CameraMode, Corners, DetectState, Webcam};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -93,6 +95,10 @@ struct PanelState<'w> {
     layout: Res<'w, Layout>,
     /// Remote control status.
     api: Res<'w, Api>,
+    /// Virtual webcam status.
+    virtual_camera: ResMut<'w, VirtualCamera>,
+    /// Where the scene is shown in the window, for the camera grid.
+    canvas: Res<'w, Canvas>,
 }
 
 #[derive(SystemParam)]
@@ -393,6 +399,10 @@ fn panel(
                         api_section(ui, t, &state.api.status, &mut session);
                     });
 
+                    section(ui, "virtual_camera", t.tr("vcam.title"), |ui| {
+                        virtual_camera_section(ui, t, &mut state.virtual_camera, &mut session);
+                    });
+
                     ui.separator();
                     ui.small(t.trf("panel.footer", &[("fps", &local.fps.shown.to_string())]));
                 });
@@ -645,9 +655,10 @@ fn calibration_overlay(
     let mut action = None;
     let detection = &state.webcam.detection;
     let screen = ctx.content_rect();
-    let window = Vec2::new(screen.width(), screen.height());
-    let fit = webcam::fit_rect(window, state.webcam.size_or(window));
-    let origin = Vec2::new(screen.min.x, screen.min.y) + fit.min;
+    // The camera picture fills the canvas as it would a window; the canvas sits in the window.
+    let canvas = state.canvas.rect;
+    let fit = webcam::fit_rect(canvas.size(), state.webcam.size_or(canvas.size()));
+    let origin = Vec2::new(screen.min.x, screen.min.y) + canvas.min + fit.min;
     let to_screen = |p: Vec2| {
         let q = origin + p * fit.size();
         egui::pos2(q.x, q.y)
@@ -874,6 +885,51 @@ fn scene_grid(
         Vec2::new(left + width, br.y),
         egui::Stroke::new(2.5, accent),
     );
+}
+
+/// The virtual webcam: on or off, its state, and installing its driver.
+fn virtual_camera_section(
+    ui: &mut egui::Ui,
+    t: Tr,
+    camera: &mut VirtualCamera,
+    session: &mut Session,
+) {
+    ui.checkbox(
+        &mut session.virtual_camera,
+        t.trf("vcam.enabled", &[("name", Feed::Scene.name())]),
+    )
+    .on_hover_text(t.tr("vcam.hint"));
+    if let Some(status) = t.virtual_camera_status(Feed::Scene, &camera.status) {
+        ui.small(status);
+    }
+    ui.checkbox(
+        &mut session.raw_camera,
+        t.trf("vcam.raw_enabled", &[("name", Feed::Raw.name())]),
+    )
+    .on_hover_text(t.tr("vcam.raw_hint"));
+    if let Some(status) = t.virtual_camera_status(Feed::Raw, &camera.raw_status) {
+        ui.small(status);
+    }
+    if cfg!(windows) {
+        let (key, remove) = if camera.installed {
+            ("vcam.uninstall", true)
+        } else {
+            ("vcam.install", false)
+        };
+        if ui
+            .add_enabled(!camera.installing, egui::Button::new(t.tr(key)))
+            .on_hover_text(t.tr("vcam.install_hint"))
+            .clicked()
+        {
+            camera.install(remove);
+        }
+        if camera.installing {
+            ui.small(t.tr("vcam.installing"));
+        }
+        if let Some(error) = &camera.install_error {
+            ui.small(t.trf("vcam.install_failed", &[("error", error)]));
+        }
+    }
 }
 
 /// The WebSocket remote control: on/off, port, and the address to give to clients.

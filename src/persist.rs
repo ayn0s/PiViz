@@ -35,6 +35,10 @@ pub struct Session {
     /// Reference points in the camera image (they depend on where the camera stands, not on
     /// the profile).
     pub camera_points: Corners,
+    /// Whether the clean picture is sent to the virtual webcam (see [`crate::virtual_camera`]).
+    pub virtual_camera: bool,
+    /// Whether the webcam's own picture is passed on to the raw virtual webcam.
+    pub raw_camera: bool,
 }
 
 impl Default for Session {
@@ -47,6 +51,8 @@ impl Default for Session {
             api_enabled: true,
             api_port: crate::api::DEFAULT_PORT,
             camera_points: DEFAULT_CORNERS,
+            virtual_camera: false,
+            raw_camera: false,
         }
     }
 }
@@ -195,6 +201,8 @@ mod tests {
             }),
             api_enabled: false,
             api_port: 9000,
+            virtual_camera: true,
+            raw_camera: true,
             camera_points: [[0.1, 0.5], [0.9, 0.52], [0.95, 0.7], [0.05, 0.68]],
         };
         let text = toml::to_string_pretty(&SavedState {

@@ -16,20 +16,23 @@
 //! | Visuals | [`keyboard`] (screen [`Layout`](keyboard::Layout)), [`notes`], [`effects`], [`draw`], [`compose`] |
 //! | Camera mode | [`webcam`], [`homography`], [`keydetect`], `camera_properties` (Windows) |
 //! | Settings and interface | [`settings`], [`persist`], [`colors`], [`i18n`], [`ui`], [`api`] |
+//! | Output | [`virtual_camera`] |
 //! | Platform | [`frame_limit`], [`icon`], [`resize_fix`] |
 //!
 //! # Threads
 //!
 //! Besides Bevy's, a few threads keep slow or real-time work off the frame: the MIDI callback
 //! (it sends notes straight to the audio thread, so sound never waits for a frame), the audio
-//! callback (never blocks), the SoundFont loader, the webcam capture and the remote control
-//! server. They only talk to Bevy through channels or a mutex-protected slot.
+//! callback (never blocks), the SoundFont loader, the webcam capture, the remote control
+//! server and the virtual webcam writer. They only talk to Bevy through channels or a
+//! mutex-protected slot.
 //!
 //! # Rendering
 //!
 //! The scene camera renders notes, flames and particles with HDR and bloom into an offscreen
 //! image; a second camera draws it to the window through `shaders/compose.wgsl` (border fade,
-//! transparency, webcam blending), then the egui panel on top. See [`compose`].
+//! transparency, webcam blending), then the egui panel on top. See [`compose`]. A third camera
+//! draws the same composition without the panel for the virtual webcam ([`virtual_camera`]).
 //!
 //! The remote control protocol is documented in `docs/API.md`.
 
@@ -57,6 +60,7 @@ mod resize_fix;
 mod settings;
 mod shared;
 mod ui;
+mod virtual_camera;
 mod webcam;
 
 use bevy::diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin};
@@ -131,6 +135,6 @@ fn main() {
         frame_limit::FrameLimitPlugin,
     ))
     // A tuple of plugins holds at most 15.
-    .add_plugins(api::ApiPlugin)
+    .add_plugins((api::ApiPlugin, virtual_camera::VirtualCameraPlugin))
     .run();
 }

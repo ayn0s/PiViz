@@ -4,11 +4,15 @@
 //! the only one drawing to the window, shows that image through `shaders/compose.wgsl` (which fades
 //! the window border, builds the alpha channel for the transparent background, or blends it over
 //! the webcam image), then draws egui on top, so the panel is neither bloomed nor faded.
+//!
+//! The scene is laid out and rendered for the [`Canvas`]: the window itself, or a fixed
+//! 1920 × 1080 while the virtual webcam sends it, which the window then shows scaled to fit.
 
 use crate::keyboard::Layout;
 use crate::persist::Session;
 use crate::settings::{Background, Settings};
 use crate::shared::Frame;
+use crate::virtual_camera;
 use crate::webcam::{self, Webcam};
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::camera::visibility::RenderLayers;
@@ -28,12 +32,34 @@ use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
 /// `shaders/compose.wgsl`, embedded in the binary under this fixed id.
 const COMPOSE_SHADER: Handle<Shader> = uuid_handle!("2f9d6c41-8b7e-4a35-b0c2-71e94d5a3f86");
-/// Render layer of the composition quad, seen only by the composition camera.
-const COMPOSE_LAYER: usize = 1;
+/// Render layer of the composition quad, seen by the composition camera and the virtual webcam's.
+pub const COMPOSE_LAYER: usize = 1;
 
 /// The scene camera (bloom, tone mapping), rendering offscreen.
 #[derive(Component)]
 pub struct MainCamera;
+
+/// The picture the scene is laid out and rendered for: the window, or while the virtual webcam
+/// sends it, a fixed size that does not depend on the window (shown in it scaled to fit).
+#[derive(Resource, Clone, Copy, PartialEq, Debug)]
+pub struct Canvas {
+    /// Size the scene is laid out for, in logical pixels.
+    pub size: Vec2,
+    /// Physical pixels of the scene image per logical pixel.
+    pub scale: f32,
+    /// Where the canvas is shown in the window, in logical pixels from its top-left corner.
+    pub rect: Rect,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self {
+            size: Vec2::ONE,
+            scale: 1.0,
+            rect: Rect::from_corners(Vec2::ZERO, Vec2::ONE),
+        }
+    }
+}
 
 #[derive(Component)]
 /// The full-window quad drawn by the composition camera.
@@ -119,10 +145,13 @@ impl Plugin for ComposePlugin {
             Shader::from_wgsl
         );
         app.add_plugins(Material2dPlugin::<ComposeMaterial>::default())
+            .init_resource::<Canvas>()
             .add_systems(Startup, setup)
+            // Before anything lays out the scene for it.
+            .add_systems(First, update_canvas)
             .add_systems(
                 Update,
-                (fit_to_window, sync_material).chain().in_set(Frame::Draw),
+                (fit_to_canvas, sync_material).chain().in_set(Frame::Draw),
             );
     }
 }
@@ -200,23 +229,63 @@ fn setup(
     commands.insert_resource(ComposeHandles { scene, material });
 }
 
-/// Keeps the offscreen scene at the window's physical size and the quad covering the window.
-fn fit_to_window(
+/// The canvas for this frame: the window, or the virtual webcam's fixed size while it sends.
+fn update_canvas(
     window: Single<&Window, With<PrimaryWindow>>,
+    session: Res<Session>,
+    mut canvas: ResMut<Canvas>,
+) {
+    let window_size = Vec2::new(window.width(), window.height()).max(Vec2::ONE);
+    let new = if session.virtual_camera {
+        let size = Vec2::new(virtual_camera::WIDTH as f32, virtual_camera::HEIGHT as f32);
+        Canvas {
+            size,
+            scale: 1.0,
+            rect: webcam::fit_rect(window_size, size),
+        }
+    } else {
+        Canvas {
+            size: window_size,
+            scale: window.scale_factor(),
+            rect: Rect::from_corners(Vec2::ZERO, window_size),
+        }
+    };
+    canvas.set_if_neq(new);
+}
+
+/// Where the canvas's center is in the world the composition cameras see (origin at the window's
+/// center, y up).
+pub fn canvas_center(canvas: &Canvas, window: &Window) -> Vec2 {
+    let center = canvas.rect.center();
+    Vec2::new(
+        center.x - window.width() / 2.0,
+        window.height() / 2.0 - center.y,
+    )
+}
+
+/// Keeps the offscreen scene at the canvas's physical size and the quad on the canvas's place in
+/// the window.
+fn fit_to_canvas(
+    window: Single<&Window, With<PrimaryWindow>>,
+    canvas: Res<Canvas>,
     handles: Res<ComposeHandles>,
     mut images: ResMut<Assets<Image>>,
     mut camera: Single<&mut RenderTarget, With<MainCamera>>,
     mut quad: Single<&mut Transform, With<ComposeQuad>>,
 ) {
-    let (width, height) = (
-        window.physical_width().max(1),
-        window.physical_height().max(1),
-    );
+    let scale = canvas.rect.size().extend(1.0);
+    let translation = canvas_center(&canvas, &window).extend(0.0);
+    if quad.scale != scale || quad.translation != translation {
+        quad.scale = scale;
+        quad.translation = translation;
+    }
+    let physical = (canvas.size * canvas.scale).round().max(Vec2::ONE);
+    let (width, height) = (physical.x as u32, physical.y as u32);
     let Some(image) = images.get(&handles.scene) else {
         return;
     };
     let size = image.texture_descriptor.size;
-    let scale_factor = window.scale_factor();
+    let scale_factor = canvas.scale;
     let target_ok = matches!(&**camera, RenderTarget::Image(t) if t.scale_factor == scale_factor);
     if size.width == width && size.height == height && target_ok {
         return;
@@ -232,7 +301,6 @@ fn fit_to_window(
         handle: handles.scene.clone(),
         scale_factor,
     });
-    quad.scale = Vec3::new(window.width(), window.height(), 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]

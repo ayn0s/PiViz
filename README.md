@@ -91,6 +91,24 @@ Hide the settings panel (<kbd>F1</kbd>), then either:
 - **Black background**: add a *Window Capture* source and set its blend mode to *Screen* or
   *Additive*.
 
+## Virtual camera
+
+On Windows, PiViz can be a webcam for video calls, Discord or OBS. Open **Virtual camera**, click
+**Install the virtual camera** once (Windows asks for administrator rights), then check **Send the
+picture to the “PiViz Virtual Camera” webcam** and pick that webcam in the other software. It
+carries the picture alone, at 1920 × 1080 and 30 fps, without the settings panel or the
+calibration grid, and keeps its size whatever the window does.
+
+PiViz holds your real webcam, so other software cannot open it. Check **Also send the webcam alone
+to “PiViz Raw Webcam”** and pick that webcam instead: it passes the real webcam's picture on, as
+it comes, at its own size and rate.
+
+Both webcams are PiViz's builds of [softcam](https://github.com/tshino/softcam) (MIT license), in
+`virtualcam/`: `piviz-vcam.dll` and `piviz-vcam-raw.dll` next to `piviz.exe`, with `32` variants
+for 32-bit programs.
+Building it needs Visual Studio 2022 or its Build Tools, with C++:
+`powershell -ExecutionPolicy Bypass -File virtualcam\build.ps1`.
+
 ## Remote control
 
 PiViz listens on `ws://127.0.0.1:7341` (this computer only). A Stream Deck plugin or a script can

@@ -1,4 +1,5 @@
 #include "DShowSoftcam.h"
+#include "PivizIdentity.h"
 
 #include <cstring>
 #include <string>
@@ -164,7 +165,7 @@ CUnknown * Softcam::CreateInstance(
 }
 
 Softcam::Softcam(LPUNKNOWN lpunk, const GUID& clsid, HRESULT *phr) :
-    CSource(NAME("DirectShow Softcam"), lpunk, clsid),
+    CSource(NAME(PIVIZ_CAMERA_NAME), lpunk, clsid),
     m_frame_buffer(FrameBuffer::open()),
     m_valid(m_frame_buffer ? true : false),
     m_width(m_frame_buffer.width()),
@@ -175,7 +176,7 @@ Softcam::Softcam(LPUNKNOWN lpunk, const GUID& clsid, HRESULT *phr) :
     // Calling the SoftcamStream constructor results in calling the CBaseOutputPin
     // constructor which registers the instance to this Softcam instance by calling
     // CSource::AddPin().
-    (void)new SoftcamStream(phr, this, L"DirectShow Softcam Stream");
+    (void)new SoftcamStream(phr, this, PIVIZ_WIDE(PIVIZ_CAMERA_NAME " Stream"));
 }
 
 
@@ -368,7 +369,7 @@ Softcam::releaseFrameBuffer()
 SoftcamStream::SoftcamStream(HRESULT *phr,
                          Softcam *pParent,
                          LPCWSTR pPinName) :
-    CSourceStream(NAME("DirectShow Softcam Stream"), phr, pParent, pPinName),
+    CSourceStream(NAME(PIVIZ_CAMERA_NAME " Stream"), phr, pParent, pPinName),
     m_valid(pParent->valid()),
     m_width(pParent->width()),
     m_height(pParent->height())
