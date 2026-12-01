@@ -13,7 +13,7 @@ use crate::midi_live::{LiveCmd, MidiLive};
 use crate::persist::{Library, Session};
 use crate::settings::{Background, Settings};
 use crate::shared::LoadSoundFont;
-use crate::virtual_camera::{Feed, VirtualCamera};
+use crate::virtual_camera::{FPS_CHOICES, Feed, VirtualCamera};
 use crate::webcam::{self, Calibration, CameraMode, Corners, DetectState, Webcam};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -899,6 +899,14 @@ fn virtual_camera_section(
         t.trf("vcam.enabled", &[("name", Feed::Scene.name())]),
     )
     .on_hover_text(t.tr("vcam.hint"));
+    ui.horizontal(|ui| {
+        ui.label(t.tr("vcam.fps"));
+        for fps in FPS_CHOICES {
+            ui.selectable_value(&mut session.virtual_camera_fps, fps, fps.to_string());
+        }
+    })
+    .response
+    .on_hover_text(t.tr("vcam.fps_hint"));
     if let Some(status) = t.virtual_camera_status(Feed::Scene, &camera.status) {
         ui.small(status);
     }

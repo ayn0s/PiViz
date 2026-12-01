@@ -123,6 +123,8 @@
   "vcam.title": "Webcam virtuelle",
   "vcam.enabled": "Envoyer l’image à la webcam « {name} »",
   "vcam.hint": "Les autres logiciels (visio, OBS, Discord…) voient l’image de PiViz comme une webcam, sans le panneau ni la grille, en 1920 × 1080.",
+  "vcam.fps": "Images/s :",
+  "vcam.fps_hint": "60 est plus fluide ; 30 demande deux fois moins de travail à la carte graphique et au processeur.",
   "vcam.running": "Envoi en cours : {width} × {height}, {fps} images/s.",
   "vcam.raw_enabled": "Envoyer aussi la webcam seule à « {name} »",
   "vcam.raw_hint": "Repasse l’image brute de ta webcam, telle qu’elle arrive, pour l’utiliser dans d’autres logiciels pendant que PiViz l’occupe. Ouvre la webcam même hors du mode caméra.",

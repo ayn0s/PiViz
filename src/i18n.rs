@@ -7,7 +7,7 @@
 use crate::audio::SoundFontState;
 use crate::keydetect::DetectError;
 use crate::midi_live::MidiStatus;
-use crate::virtual_camera::{self, Feed, VirtualCameraStatus};
+use crate::virtual_camera::{Feed, VirtualCameraStatus};
 use crate::webcam::{DetectState, PropertiesError, WebcamStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -159,11 +159,11 @@ impl Tr {
         Some(match status {
             VirtualCameraStatus::Off => return None,
             VirtualCameraStatus::Waiting => self.tr("vcam.waiting").to_owned(),
-            VirtualCameraStatus::Running { width, height } => {
+            VirtualCameraStatus::Running { width, height, fps } => {
                 let size = [
                     ("width", width.to_string()),
                     ("height", height.to_string()),
-                    ("fps", virtual_camera::FPS.to_string()),
+                    ("fps", fps.to_string()),
                 ];
                 let args: Vec<(&str, &str)> = size.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 let key = match feed {

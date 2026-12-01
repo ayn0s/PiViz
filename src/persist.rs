@@ -39,6 +39,9 @@ pub struct Session {
     pub virtual_camera: bool,
     /// Whether the webcam's own picture is passed on to the raw virtual webcam.
     pub raw_camera: bool,
+    /// Frames per second of the scene virtual webcam, one of
+    /// [`crate::virtual_camera::FPS_CHOICES`].
+    pub virtual_camera_fps: u32,
 }
 
 impl Default for Session {
@@ -53,6 +56,7 @@ impl Default for Session {
             camera_points: DEFAULT_CORNERS,
             virtual_camera: false,
             raw_camera: false,
+            virtual_camera_fps: 60,
         }
     }
 }
@@ -203,6 +207,7 @@ mod tests {
             api_port: 9000,
             virtual_camera: true,
             raw_camera: true,
+            virtual_camera_fps: 30,
             camera_points: [[0.1, 0.5], [0.9, 0.52], [0.95, 0.7], [0.05, 0.68]],
         };
         let text = toml::to_string_pretty(&SavedState {

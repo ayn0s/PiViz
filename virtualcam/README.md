@@ -5,7 +5,7 @@ lists as webcams, and that PiViz feeds.
 
 | Webcam | What PiViz sends | DLLs (64-bit, 32-bit) |
 |---|---|---|
-| **PiViz Virtual Camera** | the composed picture, 1920 × 1080, 30 fps | `piviz-vcam.dll`, `piviz-vcam32.dll` |
+| **PiViz Virtual Camera** | the composed picture, 1920 × 1080, 30 or 60 fps | `piviz-vcam.dll`, `piviz-vcam32.dll` |
 | **PiViz Raw Webcam** | the real webcam's picture, passed on | `piviz-vcam-raw.dll`, `piviz-vcam-raw32.dll` |
 
 `softcam/` is [softcam](https://github.com/tshino/softcam) by tshino (MIT license, see

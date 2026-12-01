@@ -123,6 +123,8 @@
   "vcam.title": "Virtual camera",
   "vcam.enabled": "Send the picture to the “{name}” webcam",
   "vcam.hint": "Other software (video calls, OBS, Discord…) sees PiViz as a webcam, without the panel or the grid, at 1920 × 1080.",
+  "vcam.fps": "Frame rate:",
+  "vcam.fps_hint": "60 is smoother; 30 takes half the work from the graphics card and the processor.",
   "vcam.running": "Sending: {width} × {height}, {fps} fps.",
   "vcam.raw_enabled": "Also send the webcam alone to “{name}”",
   "vcam.raw_hint": "Passes your webcam’s raw picture on, as it comes, so other software can use it while PiViz holds it. Opens the webcam even outside the camera background.",

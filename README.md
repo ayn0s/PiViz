@@ -96,7 +96,7 @@ Hide the settings panel (<kbd>F1</kbd>), then either:
 On Windows, PiViz can be a webcam for video calls, Discord or OBS. Open **Virtual camera**, click
 **Install the virtual camera** once (Windows asks for administrator rights), then check **Send the
 picture to the “PiViz Virtual Camera” webcam** and pick that webcam in the other software. It
-carries the picture alone, at 1920 × 1080 and 30 fps, without the settings panel or the
+carries the picture alone, at 1920 × 1080 and 30 or 60 fps, without the settings panel or the
 calibration grid, and keeps its size whatever the window does.
 
 PiViz holds your real webcam, so other software cannot open it. Check **Also send the webcam alone

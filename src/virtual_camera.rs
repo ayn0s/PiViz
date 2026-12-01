@@ -4,7 +4,7 @@
 //!
 //! For the first, a third camera draws the composition quad, the same one the window shows, into
 //! an image of a fixed size. It has no egui context, so the interface stays out of it, and it
-//! frames the canvas, which has that size while sending. About [`FPS`] times a second the image is
+//! frames the canvas, which has that size while sending. 30 or 60 times a second the image is
 //! read back from the GPU and handed to a writer thread, which converts it for the driver. The
 //! second gets a copy of each frame from the capture thread ([`crate::webcam::FrameTap`]).
 //!
@@ -29,8 +29,18 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 pub const WIDTH: u32 = 1920;
 /// Height of the scene webcam's picture.
 pub const HEIGHT: u32 = 1080;
-/// Frames per second of the scene webcam.
-pub const FPS: u32 = 30;
+/// Frames per second the scene webcam can send ([`Session::virtual_camera_fps`]).
+pub const FPS_CHOICES: [u32; 2] = [30, 60];
+
+/// The scene webcam's frame rate asked by the session, or 60 if it is not one of
+/// [`FPS_CHOICES`].
+fn scene_fps(session: &Session) -> u32 {
+    if FPS_CHOICES.contains(&session.virtual_camera_fps) {
+        session.virtual_camera_fps
+    } else {
+        60
+    }
+}
 
 /// One of the two virtual webcams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +80,8 @@ pub enum VirtualCameraStatus {
         width: u32,
         /// Picture height.
         height: u32,
+        /// Frames per second; 0 when they come at the webcam's pace (raw webcam).
+        fps: u32,
     },
     /// The driver is not registered with Windows yet: see [`VirtualCamera::install`].
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -163,6 +175,8 @@ struct Output {
     image: Handle<Image>,
     /// Frames for the scene writer while it runs; dropping it stops the thread.
     frames: Option<Sender<Vec<u8>>>,
+    /// Frames per second of the running scene writer.
+    fps: u32,
     /// Whether the raw writer runs (its frames come through the webcam's tap).
     raw: bool,
     /// For the writer threads to report their state.
@@ -234,6 +248,7 @@ fn setup(
     commands.insert_resource(Output {
         image,
         frames: None,
+        fps: 0,
         raw: false,
         reports_tx,
         reports_rx,
@@ -273,12 +288,18 @@ fn run_writers(
             }
         }
     }
+    // A new frame rate needs a new sender: the driver takes it at creation.
+    let fps = scene_fps(&session);
+    if output.frames.is_some() && output.fps != fps {
+        output.frames = None;
+    }
     match (session.virtual_camera, output.frames.is_some()) {
         (true, false) => {
             let (frames_tx, frames_rx) = bounded(2);
             output.frames = Some(frames_tx);
+            output.fps = fps;
             spawn_writer(Feed::Scene, output.reports_tx.clone(), move |report| {
-                scene_writer(&frames_rx, report);
+                scene_writer(&frames_rx, fps, report);
             });
         }
         (false, true) => output.frames = None,
@@ -307,8 +328,8 @@ fn run_writers(
     }
 }
 
-/// Renders and reads back the clean picture on the frames that are due, about [`FPS`] times a
-/// second, and nothing on the others. The output camera frames exactly the canvas, which has the
+/// Renders and reads back the clean picture on the frames that are due, at the scene webcam's
+/// frame rate, and nothing on the others. The output camera frames exactly the canvas, which has the
 /// output's size while sending: the picture fills it, whatever the window does.
 #[allow(clippy::too_many_arguments)]
 fn schedule_frame(
@@ -322,7 +343,11 @@ fn schedule_frame(
     readback: Single<Entity, With<OutputReadback>>,
 ) {
     let now = time.elapsed_secs_f64();
-    let due = output.frames.is_some() && camera.status.running() && now >= output.next;
+    let interval = 1.0 / f64::from(output.fps.max(1));
+    // Half a frame of slack: at 60 fps on a 60 Hz display, a frame drawn a hair early must not
+    // be skipped.
+    let due =
+        output.frames.is_some() && camera.status.running() && now + interval / 2.0 >= output.next;
     let (cam, projection, transform) = &mut *camera_entity;
     if cam.is_active != due {
         cam.is_active = due;
@@ -331,7 +356,6 @@ fn schedule_frame(
         commands.entity(*readback).remove::<Readback>();
         return;
     }
-    let interval = 1.0 / f64::from(FPS);
     // Catch up after a stall without bursting.
     output.next = (output.next + interval).max(now);
 
@@ -387,9 +411,9 @@ fn spawn_writer(
 }
 
 #[cfg(windows)]
-/// Publishes the composed pictures (GPU readbacks) until `frames` is closed.
-fn scene_writer(frames: &Receiver<Vec<u8>>, report: &dyn Fn(VirtualCameraStatus)) {
-    let camera = match driver::Camera::open(Feed::Scene, WIDTH, HEIGHT, FPS) {
+/// Publishes the composed pictures (GPU readbacks), `fps` a second, until `frames` is closed.
+fn scene_writer(frames: &Receiver<Vec<u8>>, fps: u32, report: &dyn Fn(VirtualCameraStatus)) {
+    let camera = match driver::Camera::open(Feed::Scene, WIDTH, HEIGHT, fps) {
         Ok(camera) => camera,
         Err(status) => {
             report(status);
@@ -399,6 +423,7 @@ fn scene_writer(frames: &Receiver<Vec<u8>>, report: &dyn Fn(VirtualCameraStatus)
     report(VirtualCameraStatus::Running {
         width: WIDTH,
         height: HEIGHT,
+        fps,
     });
     let stride = (WIDTH as usize * 4).div_ceil(256) * 256;
     let mut bgr = vec![0u8; (WIDTH * HEIGHT * 3) as usize];
@@ -436,7 +461,11 @@ fn raw_writer(frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)
                 }
             }
             bgr.resize((width * height * 3) as usize, 0);
-            report(VirtualCameraStatus::Running { width, height });
+            report(VirtualCameraStatus::Running {
+                width,
+                height,
+                fps: 0,
+            });
         }
         if let Some((camera, ..)) = &camera
             && rgba_to_bgr(
@@ -454,7 +483,7 @@ fn raw_writer(frames: &Receiver<RgbaFrame>, report: &dyn Fn(VirtualCameraStatus)
 
 #[cfg(not(windows))]
 /// No virtual webcam on this system yet.
-fn scene_writer(_frames: &Receiver<Vec<u8>>, report: &dyn Fn(VirtualCameraStatus)) {
+fn scene_writer(_frames: &Receiver<Vec<u8>>, _fps: u32, report: &dyn Fn(VirtualCameraStatus)) {
     report(VirtualCameraStatus::Unsupported);
 }
 
