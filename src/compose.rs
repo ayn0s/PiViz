@@ -7,23 +7,30 @@
 //!
 //! The scene is laid out and rendered for the [`Canvas`]: the window itself, or a fixed
 //! 1920 × 1080 while the virtual webcam sends it, which the window then shows scaled to fit.
+//!
+//! Over the camera, the smoke is not part of the flat scene: the composition raymarches it as a
+//! volume standing on the far edge of the real keyboard, placed in 3D from the reference points
+//! and the camera's focal length (see [`smoke_frame`]).
 
+use crate::colors::Palette;
 use crate::keyboard::Layout;
+use crate::keydetect;
 use crate::persist::Session;
-use crate::settings::{Background, Settings};
+use crate::settings::{Background, LineEffect, Settings};
 use crate::shared::Frame;
 use crate::virtual_camera;
 use crate::webcam::{self, Webcam};
-use bevy::asset::{load_internal_asset, uuid_handle};
+use bevy::asset::{RenderAssetUsages, load_internal_asset, uuid_handle};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{Hdr, ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, BlendState, Extent3d, RenderPipelineDescriptor, ShaderType,
-    SpecializedMeshPipelineError, TextureFormat,
+    SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPlugin};
@@ -34,6 +41,17 @@ use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 const COMPOSE_SHADER: Handle<Shader> = uuid_handle!("2f9d6c41-8b7e-4a35-b0c2-71e94d5a3f86");
 /// Render layer of the composition quad, seen by the composition camera and the virtual webcam's.
 pub const COMPOSE_LAYER: usize = 1;
+/// Height of the smoke volume over the camera, in scene pixels.
+const SMOKE_HEIGHT: f32 = 170.0;
+/// Half the depth of the smoke volume at its top, in white keys: the smoke spreads as it rises.
+const SMOKE_DEPTH: f32 = 0.8;
+/// Glow colors passed to the smoke volume, from the low to the high end of the keyboard.
+const SMOKE_COLORS: usize = 8;
+/// Voxels along each side of the smoke noise texture.
+const NOISE_SIZE: u32 = 32;
+/// Random values along each side of the noise lattice: features are `NOISE_SIZE / NOISE_CELLS`
+/// voxels wide, and the texture tiles.
+const NOISE_CELLS: u32 = 8;
 
 /// The scene camera (bloom, tone mapping), rendering offscreen.
 #[derive(Component)]
@@ -72,7 +90,8 @@ struct ComposeParams {
     settings: Vec4,
     /// Linear background color the border fades to.
     background: Vec4,
-    /// x: camera background, y: camera brightness, z: the scene has a valid projection.
+    /// x: camera background, y: camera brightness, z: the scene has a valid projection, w: the
+    /// scene shows in full below the line (the flames' mirror) rather than only near it.
     camera: Vec4,
     /// Camera image within the window, in window uv: xy offset, zw size.
     camera_rect: Vec4,
@@ -82,6 +101,26 @@ struct ComposeParams {
     to_scene_y: Vec4,
     /// Third row of the camera → scene homography (the perspective divisor).
     to_scene_w: Vec4,
+    /// x: the flame line, y: height of the rising area, z: left end of the keys, w: their
+    /// length, all in scene uv (origin top-left).
+    line: Vec4,
+    /// Smoke volume over the camera. x: on, y: focal length (picture widths), z: picture height
+    /// over width, w: brightness.
+    smoke: Vec4,
+    /// Where the camera is in the smoke volume's frame, in scene pixels; w: the smoke's density.
+    smoke_eye: Vec4,
+    /// First row of the camera → smoke volume rotation: along the keys, low to high; w: the
+    /// smoke's speed.
+    smoke_x: Vec4,
+    /// Second row: straight up.
+    smoke_y: Vec4,
+    /// Third row: across the keyboard.
+    smoke_z: Vec4,
+    /// x: length along the keys, y: height, z: half depth at the top (scene pixels), w: the left
+    /// end of the keys in scene uv.
+    smoke_box: Vec4,
+    /// Glow colors along the keyboard, low to high (linear).
+    smoke_colors: [Vec4; SMOKE_COLORS],
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -98,6 +137,10 @@ struct ComposeMaterial {
     #[sampler(4)]
     /// The latest webcam frame (owned by [`Webcam`]).
     camera: Handle<Image>,
+    #[texture(5, dimension = "3d")]
+    #[sampler(6)]
+    /// Tiling 3D noise the smoke volume is made of.
+    noise: Handle<Image>,
 }
 
 impl Material2d for ComposeMaterial {
@@ -218,6 +261,7 @@ fn setup(
         params: ComposeParams::default(),
         scene: scene.clone(),
         camera: webcam.image.clone(),
+        noise: images.add(noise_texture()),
     });
     commands.spawn((
         ComposeQuad,
@@ -303,6 +347,106 @@ fn fit_to_canvas(
     });
 }
 
+/// Smooth value noise that tiles in all three directions, for the smoke volume: random values on a
+/// lattice, blended with a quintic curve so no cell shows.
+fn noise_texture() -> Image {
+    let cells = NOISE_CELLS as usize;
+    let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+    let lattice: Vec<f32> = (0..cells.pow(3))
+        .map(|_| {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+        })
+        .collect();
+    let at = |x: usize, y: usize, z: usize| {
+        lattice[x % cells + cells * (y % cells + cells * (z % cells))]
+    };
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let n = NOISE_SIZE as usize;
+    let per_cell = n as f32 / cells as f32;
+    let mut data = Vec::with_capacity(n.pow(3));
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..n {
+                let p = Vec3::new(i as f32, j as f32, k as f32) / per_cell;
+                let c = p.floor();
+                let f = p - c;
+                let (x, y, z) = (c.x as usize, c.y as usize, c.z as usize);
+                let (u, v, w) = (fade(f.x), fade(f.y), fade(f.z));
+                let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                let face = |z: usize| {
+                    lerp(
+                        lerp(at(x, y, z), at(x + 1, y, z), u),
+                        lerp(at(x, y + 1, z), at(x + 1, y + 1, z), u),
+                        v,
+                    )
+                };
+                data.push((lerp(face(z), face(z + 1), w) * 255.0).round() as u8);
+            }
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: NOISE_SIZE,
+            height: NOISE_SIZE,
+            depth_or_array_layers: NOISE_SIZE,
+        },
+        TextureDimension::D3,
+        data,
+        TextureFormat::R8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    image
+}
+
+/// The smoke volume's frame as the camera sees it: where the camera is in it (scene pixels) and
+/// the rows of the rotation from camera rays to it (along the keys, up, across).
+///
+/// The reference points map the scene's plane, standing on the far edge, onto the picture. With
+/// the focal length, that map is the plane in 3D: for a pinhole camera looking along z, the
+/// columns of `rays × scene_to_camera` are the plane's x and y axes and its origin, up to one
+/// common scale, which is fixed by taking a scene pixel as the unit.
+fn smoke_frame(
+    layout: &Layout,
+    corners: &webcam::Corners,
+    focal: f32,
+    aspect: f32,
+) -> Option<(Vec3, [Vec3; 3])> {
+    let to_camera = webcam::scene_to_camera(layout, corners)?;
+    // Picture uv (0..1, y down) to the direction it is seen in, picture widths per focal length.
+    let rays = Mat3::from_cols(
+        Vec3::new(1.0 / focal, 0.0, 0.0),
+        Vec3::new(0.0, aspect / focal, 0.0),
+        Vec3::new(-0.5 / focal, -0.5 * aspect / focal, 1.0),
+    );
+    let plane = rays * to_camera;
+    let (along, down, base) = (plane.x_axis, plane.y_axis, plane.z_axis);
+    let line = 0.5 - layout.hit_y / layout.height;
+    let left = 0.5 - layout.span_w / layout.width / 2.0;
+    // The left end of the far edge, in front of the camera.
+    let mut origin = base + along * left + down * line;
+    let sign = origin.z.signum();
+    origin *= sign;
+    let (along, down) = (along * sign, down * sign);
+    let pixel = along.length() / layout.width;
+    let x = along.try_normalize()?;
+    let up = -(down - x * down.dot(x)).try_normalize()?;
+    let across = x.cross(up);
+    let eye = -origin;
+    let eye = Vec3::new(eye.dot(x), eye.dot(up), eye.dot(across)) / pixel;
+    Some((eye, [x, up, across]))
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Recomputes the shader parameters each frame (edge fade, background, camera rectangle,
 /// homography) and writes them only when they changed or the camera texture was replaced.
@@ -312,6 +456,7 @@ fn sync_material(
     clear: Res<ClearColor>,
     session: Res<Session>,
     webcam: Res<Webcam>,
+    palette: Res<Palette>,
     handles: Res<ComposeHandles>,
     mut materials: ResMut<Assets<ComposeMaterial>>,
     mut generation: Local<u64>,
@@ -334,7 +479,8 @@ fn sync_material(
             1.0,
             settings.camera_brightness,
             f32::from(to_scene.is_some()),
-            0.0,
+            // The flat flames hang mirrored below the line: the scene shows there in full.
+            f32::from(settings.line_effect == LineEffect::Flames),
         );
         params.camera_rect = Vec4::new(
             rect.min.x / window.x,
@@ -347,6 +493,38 @@ fn sync_material(
         params.to_scene_x = h.x_axis.extend(0.0);
         params.to_scene_y = h.y_axis.extend(0.0);
         params.to_scene_w = h.z_axis.extend(0.0);
+        params.line = Vec4::new(
+            0.5 - layout.hit_y / layout.height,
+            (layout.top_y - layout.hit_y) / layout.height,
+            0.5 - layout.span_w / layout.width / 2.0,
+            layout.span_w / layout.width,
+        );
+        let picture = webcam.size_or(window);
+        let aspect = picture.y / picture.x.max(1.0);
+        let focal = session
+            .camera_focal
+            .unwrap_or(keydetect::DEFAULT_FOCAL as f32);
+        let look = settings.smoke;
+        if settings.line_effect == LineEffect::Smoke
+            && let Some((eye, [x, y, z])) =
+                smoke_frame(&layout, &session.camera_points, focal, aspect)
+        {
+            params.smoke = Vec4::new(1.0, focal, aspect, 0.5 * settings.glow * look.brightness);
+            params.smoke_eye = eye.extend(look.density);
+            params.smoke_x = x.extend(look.speed);
+            params.smoke_y = y.extend(0.0);
+            params.smoke_z = z.extend(0.0);
+            params.smoke_box = Vec4::new(
+                layout.span_w,
+                SMOKE_HEIGHT * look.height,
+                layout.white_w * SMOKE_DEPTH,
+                0.5 - layout.span_w / layout.width / 2.0,
+            );
+            params.smoke_colors = std::array::from_fn(|i| {
+                let t = i as f32 / (SMOKE_COLORS - 1) as f32;
+                Vec4::from_array(palette.accent_at(t).to_f32_array())
+            });
+        }
     }
     // A replaced camera texture (new frame size) needs the material's bind group rebuilt.
     let new_texture = webcam.generation != *generation;

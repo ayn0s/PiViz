@@ -24,7 +24,8 @@ SoundFont sound. Made for practice, streaming and video.
 ## Features
 
 - **Live MIDI**: connects to your piano automatically and plays it through any SoundFont.
-- **Visuals**: beveled glowing notes, animated flames, sparks and embers, bloom.
+- **Visuals**: beveled glowing notes, animated flames or smoke (height, brightness, speed and
+  density adjustable), sparks and embers, bloom.
 - **Colors**: solid or gradient notes and glow, built-in presets and your own.
 - **Profiles**: save complete looks and switch between them.
 - **Camera mode**: a webcam image with the notes rising from your real keyboard, in perspective.
@@ -73,8 +74,10 @@ the flame line, on the far edge of your keyboard, and points 1 and 2 a little ab
 the perspective. A grid shows the result live.
 
 Or let PiViz find the keyboard: **Auto detect** looks for the black keys in the camera
-image and places the four points for you, even when only part of the keyboard is filmed. The keys
-found show as blue dots; drag any that are off onto the far end of its black key and the grid
+image and places the four points for you, even when only part of the keyboard is filmed. It
+works out which way is straight up from the keyboard, so the notes rise vertically above its far
+edge, and the smoke rises there in 3D, in perspective, lighting the real keys. The keys found
+show as blue dots; drag any that are off onto the far end of its black key and the grid
 follows. If the grid's Cs do not fall on your Cs, use **Octave −/+**. **Tilt −/+** turns the
 grid around the keyboard edge, and **Height −/+** makes it taller or shorter.
 

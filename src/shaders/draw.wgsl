@@ -1,4 +1,5 @@
-// Batched 2D primitives for PiViz: beveled notes, light beams, flames (rising or hanging), additive rects.
+// Batched 2D primitives for PiViz: beveled notes, light beams, flames or smoke along the line
+// (rising or hanging), additive rects.
 //
 // Per-vertex data (see draw.rs):
 //   local: offset from the quad center, in pixels
@@ -10,6 +11,8 @@
 
 // x: relief strength, y: halo strength, z: hit line y (world), w: top of the screen (world)
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> params: vec4<f32>;
+// x: the line's effect (0 flames, 1 smoke), y: its density (1 = normal)
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var<uniform> line_fx: vec4<f32>;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -102,8 +105,79 @@ fn beam(in: VertexOutput) -> vec4<f32> {
     let half = in.shape.xy;
     let fy = clamp((in.local.y + half.y) / (2.0 * half.y), 0.0, 1.0);
     let fx = in.local.x / half.x;
-    let i = pow(1.0 - fy, 2.2) * exp(-fx * fx * 2.5);
+    // Fades across as well as up, down to zero before the sides: no straight edge.
+    let across = exp(-fx * fx * 2.5) * (1.0 - smoothstep(0.7, 1.0, abs(fx)));
+    let i = pow(1.0 - fy, 2.2) * across;
     return vec4(in.color.rgb * i, 0.0);
+}
+
+fn hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+// Rotating each octave hides the axes of the noise lattice.
+const OCTAVE_ROT = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
+
+// Fractal sum of value noise, 0..1.
+fn fbm(p: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var i = 0; i < 5; i++) {
+        v += a * value_noise(q);
+        q = OCTAVE_ROT * q * 2.03 + vec2(17.0, 9.2);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Flickering flame rising from the bottom edge (or hanging from the top edge when `down`):
+// pointed tongues of a domain-warped noise, over a bright core on the line. A higher `density`
+// lets more tongues through.
+// `param` is the animation time; color alpha is the edge fade: the fraction of the half-width
+// over which the sides fade out (1 = single tapering flame, small = wide strip with soft ends).
+fn flames(in: VertexOutput, down: bool, density: f32) -> vec4<f32> {
+    let half = in.shape.xy;
+    let t = in.shape.z;
+    let x = in.world.x;
+    // Height above the line; hanging flames measure it downward so they also move away from it.
+    let y = select(in.local.y, -in.local.y, down) + half.y;
+
+    // The crest height wanders slowly along the line, so the top is never flat.
+    let crest = 0.45 + 0.55 * fbm(vec2(x * 0.007, t * 0.35));
+    let fy = clamp(y / (2.0 * half.y * crest), 0.0, 1.0);
+
+    // Single flames narrow toward their tip; every flame reaches exactly zero at the quad sides.
+    let edge_fade = in.color.a;
+    let taper = max(1.0 - fy * 0.7 * edge_fade, 0.05);
+    let fx = in.local.x / (half.x * taper);
+    let side = smoothstep(0.0, 1.0, clamp((1.0 - abs(fx)) / edge_fade, 0.0, 1.0));
+
+    // World-space noise, stretched vertically into tongues and curled by a domain warp.
+    let p = vec2(x * 0.024, y * 0.016 - t * 1.6);
+    let warp = fbm(p * 0.8 + vec2(t * 0.1, -t * 0.3));
+    let n = fbm(p + vec2(warp * 1.6 - 0.8, warp * 0.8));
+    // The threshold rises with height: only the strongest tongues reach the top, as pointed tips.
+    let thr = 0.28 + 0.62 * fy - 0.15 * (density - 1.0);
+    let tongues = smoothstep(thr, thr + 0.18, n) * (1.0 - smoothstep(0.7, 1.0, fy));
+    let wisps = smoothstep(0.5, 0.8, n) * (1.0 - fy) * (1.0 - fy) * 0.3 * density;
+    let core = exp(-y / 2.0) * 1.2 + exp(-y / 9.0) * 0.35;
+
+    let i = (tongues + wisps + core) * side;
+    // The hottest parts drift toward white.
+    let col = in.color.rgb * i + vec3(max(i - 0.8, 0.0) * 0.6);
+    return vec4(col, 0.0);
 }
 
 // Gradient noise (Inigo Quilez): smooth everywhere, without the blocky creases of value noise.
@@ -123,9 +197,6 @@ fn gradient_noise(p: vec2<f32>) -> f32 {
     let d = dot(grad_hash(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
-
-// Rotating each octave hides the axes of the noise lattice.
-const OCTAVE_ROT = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
 
 // Fractal sum of gradient noise, roughly -0.7..0.7.
 fn smoke_fbm(p: vec2<f32>) -> f32 {
@@ -149,8 +220,9 @@ fn smoke_fbm(p: vec2<f32>) -> f32 {
 // of the quad, so the smoke has no visible boundary.
 //
 // `param` is the animation time; color alpha is the edge fade: the fraction of the half-width
-// over which the sides fade out (1 = a single plume, small = a wide strip with soft ends).
-fn flame(in: VertexOutput, down: bool) -> vec4<f32> {
+// over which the sides fade out (1 = a single plume, small = a wide strip with soft ends). A
+// higher `density` fills the gaps between wisps.
+fn smoke(in: VertexOutput, down: bool, density: f32) -> vec4<f32> {
     let half = in.shape.xy;
     let t = in.shape.z;
     let x = in.world.x;
@@ -182,10 +254,11 @@ fn flame(in: VertexOutput, down: bool) -> vec4<f32> {
     // it glows brighter. Both ease off within about twenty pixels.
     let near = exp(-y / 20.0);
     // The threshold rises with height: thick near the line, only the densest wisps reach high.
-    let density = smoothstep(-0.15 + 0.35 * h - 0.35 * near, 0.55 - 0.2 * near, n);
+    let shift = 0.2 * (density - 1.0);
+    let filled = smoothstep(-0.15 + 0.35 * h - 0.35 * near - shift, 0.55 - 0.2 * near - shift, n);
     // Zero, with zero slope, at the far edge: the smoke dissolves instead of being cut.
     let envelope = (1.0 - h) * (1.0 - h);
-    let smoke = density * envelope * (0.9 + 1.6 * near);
+    let amount = filled * envelope * (0.9 + 1.6 * near);
 
     // The hot seam on the line itself, with a short glow above it.
     let seam = exp(-y / 1.3) + exp(-y / 6.0) * 0.25;
@@ -194,8 +267,16 @@ fn flame(in: VertexOutput, down: bool) -> vec4<f32> {
     let base = in.color.rgb;
     let luma = dot(base, vec3(0.2126, 0.7152, 0.0722));
     let cooled = mix(base, vec3(luma), 0.35 * h);
-    let col = (cooled * smoke + base * seam + vec3(max(seam - 0.8, 0.0) * 0.5)) * side;
+    let col = (cooled * amount + base * seam + vec3(max(seam - 0.8, 0.0) * 0.5)) * side;
     return vec4(col, 0.0);
+}
+
+// The effect chosen for the line, rising or hanging.
+fn line_effect(in: VertexOutput, down: bool) -> vec4<f32> {
+    if line_fx.x > 0.5 {
+        return smoke(in, down, line_fx.y);
+    }
+    return flames(in, down, line_fx.y);
 }
 
 // Additive rectangle with anti-aliased sides.
@@ -209,8 +290,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     switch u32(in.shape.w + 0.5) {
         case 0u: { return note(in); }
         case 1u: { return beam(in); }
-        case 2u: { return flame(in, false); }
-        case 4u: { return flame(in, true); }
+        case 2u: { return line_effect(in, false); }
+        case 4u: { return line_effect(in, true); }
         default: { return flat_rect(in); }
     }
 }

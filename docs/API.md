@@ -89,6 +89,11 @@ Colors are `[r, g, b]` (0–255) or `"#rrggbb"`.
 | `sparks` | number | 0–3 (0 = none) |
 | `relief` | number | 0–2: 3D bevel of the notes |
 | `halo` | number | 0–3 |
+| `line_effect` | string | `"flames"` or `"smoke"`: what rises along the line |
+| `flames.height`, `smoke.height` | number | 0.3–2.5: how high it rises (1 = as designed) |
+| `flames.brightness`, `smoke.brightness` | number | 0–3 |
+| `flames.speed`, `smoke.speed` | number | 0–3 (0 = still) |
+| `flames.density`, `smoke.density` | number | 0.2–2: more tongues of flame, fewer gaps in the smoke |
 | `volume` | number | 0–1.5 |
 | `camera_brightness` | number | 0.1–1 |
 | `show_keyboard` | bool | |

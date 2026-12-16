@@ -376,6 +376,11 @@ impl Plugin for WebcamPlugin {
             .spawn({
                 let event_tx = event_tx.clone();
                 move || {
+                    // For working on the camera mode without a camera: a still picture instead.
+                    if let Some(path) = std::env::var_os("PIVIZ_CAMERA_IMAGE") {
+                        still_worker(&path, &cmd_rx, &event_tx, &worker_latest.0, &worker_shown);
+                        return;
+                    }
                     worker(
                         &cmd_rx,
                         &event_tx,
@@ -469,6 +474,9 @@ fn receive_events(
             }
             Event::Detected(Ok(found)) => {
                 session.camera_points = found.corners;
+                if found.focal.is_some() {
+                    session.camera_focal = found.focal;
+                }
                 webcam.detection = DetectState::Found(found);
             }
             Event::Detected(Err(error)) => webcam.detection = DetectState::Failed(error),
@@ -751,6 +759,95 @@ fn worker(
             }
         }
     }
+}
+
+/// Stands in for [`worker`] when `PIVIZ_CAMERA_IMAGE` names a binary PPM picture (P6): every
+/// camera is that picture, 30 times a second. For working on the camera mode without a camera.
+fn still_worker(
+    path: &std::ffi::OsStr,
+    cmds: &Receiver<Cmd>,
+    events: &Sender<Event>,
+    latest: &Mutex<Option<RgbaFrame>>,
+    shown: &AtomicBool,
+) {
+    let Some(frame) = std::fs::read(path).ok().and_then(|data| read_ppm(&data)) else {
+        let _ = events.send(Event::Status(WebcamStatus::Failed(format!(
+            "PIVIZ_CAMERA_IMAGE: not a binary PPM picture: {}",
+            path.display()
+        ))));
+        return;
+    };
+    let name = "PIVIZ_CAMERA_IMAGE".to_string();
+    let mut open = false;
+    loop {
+        let cmd = match cmds.recv_timeout(Duration::from_millis(33)) {
+            Ok(cmd) => Some(cmd),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        };
+        match cmd {
+            Some(Cmd::Refresh) => {
+                let _ = events.send(Event::Devices(vec![name.clone()]));
+            }
+            Some(Cmd::Open(..)) => {
+                open = true;
+                let _ = events.send(Event::Status(WebcamStatus::Running {
+                    name: name.clone(),
+                    width: frame.width,
+                    height: frame.height,
+                    fps: 30,
+                }));
+                let _ = events.send(Event::Modes(Vec::new(), None));
+                let _ = events.send(Event::Size(UVec2::new(frame.width, frame.height)));
+            }
+            Some(Cmd::Close) => {
+                open = false;
+                if let Ok(mut slot) = latest.lock() {
+                    *slot = None;
+                }
+                let _ = events.send(Event::Status(WebcamStatus::Off));
+            }
+            Some(Cmd::Detect(current)) if open => spawn_detection(&frame, current, events),
+            Some(Cmd::Detect(_)) => {
+                let _ = events.send(Event::Detected(Err(DetectError::FrameMissing)));
+            }
+            None => {}
+        }
+        if open
+            && shown.load(Ordering::Relaxed)
+            && let Ok(mut slot) = latest.lock()
+        {
+            *slot = Some(frame.clone());
+        }
+    }
+}
+
+/// A binary PPM picture (P6, 8 bits) as an RGBA frame.
+fn read_ppm(data: &[u8]) -> Option<RgbaFrame> {
+    let mut fields = data.splitn(4, |&b| b == b'\n');
+    if fields.next()? != b"P6" {
+        return None;
+    }
+    let size = std::str::from_utf8(fields.next()?).ok()?;
+    let (width, height) = size.trim().split_once(' ')?;
+    let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+    fields.next()?;
+    let rgb = fields.next()?;
+    if rgb.len() < (width * height * 3) as usize {
+        return None;
+    }
+    let data = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .take((width * height) as usize)
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect();
+    Some(RgbaFrame {
+        width,
+        height,
+        data,
+    })
 }
 
 /// Runs the keyboard detection on a copy of `frame`, on its own thread so capture goes on.
