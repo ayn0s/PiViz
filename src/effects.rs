@@ -20,10 +20,13 @@ const MAX_PARTICLES: usize = 6000;
 const Z_GLOW: f32 = 13.0;
 /// Z of the particles: above everything else in the scene.
 const Z_PARTICLES: f32 = 14.0;
-/// Height of the flame strip running along the whole keyboard.
-const BASE_FLAME_HEIGHT: f32 = 45.0;
-/// Extra height of the flame above a fully lit key.
-const KEY_FLAME_HEIGHT: f32 = 75.0;
+/// Height of the smoke strip running along the whole keyboard. The smoke thins out long before
+/// it, so this is room to dissolve, not a visible edge.
+const BASE_FLAME_HEIGHT: f32 = 160.0;
+/// Extra height of the smoke plume above a fully lit key.
+const KEY_FLAME_HEIGHT: f32 = 160.0;
+/// Width of the smoke plume above a lit key, in white keys.
+const KEY_FLAME_WIDTH: f32 = 3.2;
 /// Seconds for a key flame to grow, and to die down after release.
 const FLAME_RISE: f32 = 0.18;
 /// Seconds for a key's flame to die down after release.
@@ -274,7 +277,7 @@ fn spawn_bursts(
     }
 }
 
-/// The flame strip along the whole keyboard, in the glow color (solid or gradient).
+/// The smoke strip along the whole keyboard, in the glow color (solid or gradient).
 fn base_flame(
     time: Res<Time>,
     layout: Res<Layout>,
@@ -338,7 +341,7 @@ fn update_glows(
             let height = BASE_FLAME_HEIGHT + KEY_FLAME_HEIGHT * eased;
             draw.flame(
                 Vec2::new(x, layout.hit_y - 1.0),
-                Vec2::new(layout.white_w * 2.4, height),
+                Vec2::new(layout.white_w * KEY_FLAME_WIDTH, height),
                 now,
                 glow(color, 0.8 * settings.glow * eased),
                 1.0,
@@ -347,7 +350,7 @@ fn update_glows(
             if !layout.keyboard && below > 1.0 {
                 draw.flame_down(
                     Vec2::new(x, layout.hit_y + 1.0),
-                    Vec2::new(layout.white_w * 2.4, (height * 0.5).min(below)),
+                    Vec2::new(layout.white_w * KEY_FLAME_WIDTH, (height * 0.5).min(below)),
                     now,
                     glow(color, 0.5 * settings.glow * eased),
                     1.0,
