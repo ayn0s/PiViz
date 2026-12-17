@@ -1,10 +1,11 @@
-//! Bars rising from the keys being played, pushed to the shared `DrawList`.
+//! Bars rising from the keys being played, pushed to the shared `DrawList`, or over the camera
+//! with 3D notes on, handed to the composition as blocks in [`NotesInSpace`].
 
 use crate::colors::Palette;
 use crate::draw::DrawList;
 use crate::keyboard::Layout;
 use crate::midi_live::LiveNote;
-use crate::settings::{Settings, glow};
+use crate::settings::{Background, Settings, glow};
 use crate::shared::Frame;
 use bevy::prelude::*;
 
@@ -14,6 +15,15 @@ const MIN_HEIGHT: f32 = 4.0;
 const HELD_BOOST: f32 = 1.3;
 /// Bars keep moving this far past the top edge before being dropped (they are faded out by then).
 const OFFSCREEN: f32 = 24.0;
+/// Most notes drawn as 3D blocks (the composition's uniform holds this many).
+pub const MAX_NOTES_3D: usize = 128;
+
+/// The notes as 3D blocks over the camera, for the composition (see `shaders/compose.wgsl`), two
+/// vectors each: (center along the keys, bottom, top, half width), in pixels from the left end of
+/// the keys on the line, and (linear color, 1 while held). Refilled every frame; empty unless
+/// 3D notes are on over the camera, in which case the flat bars are not drawn.
+#[derive(Resource, Default)]
+pub struct NotesInSpace(pub Vec<[Vec4; 2]>);
 
 /// A note bar: grows while its key is held, then floats up.
 struct Bar {
@@ -37,6 +47,7 @@ pub struct NotesPlugin;
 impl Plugin for NotesPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(LiveBars(Vec::with_capacity(512)))
+            .insert_resource(NotesInSpace(Vec::with_capacity(MAX_NOTES_3D)))
             .add_systems(
                 Update,
                 (track_notes, push_bars).chain().in_set(Frame::Gather),
@@ -78,7 +89,10 @@ fn push_bars(
     settings: Res<Settings>,
     mut bars: ResMut<LiveBars>,
     mut draw: ResMut<DrawList>,
+    mut space: ResMut<NotesInSpace>,
 ) {
+    space.0.clear();
+    let in_space = settings.notes_3d && settings.background == Background::Camera;
     let now = time.elapsed_secs_f64();
     let speed = settings.fall_speed as f64;
     let (hit_y, top_y) = (layout.hit_y, layout.top_y);
@@ -92,6 +106,23 @@ fn push_bars(
         let top = (hit_y + ((now - bar.start) * speed) as f32).min(top_y + OFFSCREEN);
         let boost = if held { HELD_BOOST } else { 1.0 };
         let k = bar.key as usize;
+        if in_space {
+            // The newest notes are last: past the limit, the oldest (highest) ones go.
+            if space.0.len() == MAX_NOTES_3D {
+                space.0.remove(0);
+            }
+            let color = glow(bar.color, settings.glow * boost);
+            space.0.push([
+                Vec4::new(
+                    layout.key_x[k] + layout.span_w / 2.0,
+                    bottom - hit_y,
+                    bottom - hit_y + (top - bottom).max(MIN_HEIGHT),
+                    layout.note_w[k] / 2.0,
+                ),
+                Vec4::new(color.red, color.green, color.blue, f32::from(held)),
+            ]);
+            continue;
+        }
         draw.note(
             Vec2::new(layout.key_x[k], (bottom + top) / 2.0),
             Vec2::new(layout.note_w[k], (top - bottom).max(MIN_HEIGHT)),

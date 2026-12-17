@@ -89,6 +89,10 @@ Colors are `[r, g, b]` (0–255) or `"#rrggbb"`.
 | `sparks` | number | 0–3 (0 = none) |
 | `relief` | number | 0–2: 3D bevel of the notes |
 | `halo` | number | 0–3 |
+| `notes_3d` | bool | over the camera, notes as 3D glass blocks |
+| `notes_3d_opacity` | number | 0–1: opacity of the 3D notes in the middle |
+| `notes_3d_depth` | number | 0.1–1.5: depth of the 3D notes, as a fraction of their width |
+| `notes_3d_glow_reach` | number | 0.3–3: how far the 3D notes' halo reaches |
 | `line_effect` | string | `"flames"` or `"smoke"`: what rises along the line |
 | `flames.height`, `smoke.height` | number | 0.3–2.5: how high it rises (1 = as designed) |
 | `flames.brightness`, `smoke.brightness` | number | 0–3 |

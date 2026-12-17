@@ -40,6 +40,14 @@ pub struct Settings {
     pub show_panel: bool,
     /// Whether the virtual keyboard is shown (ignored on the camera background).
     pub show_keyboard: bool,
+    /// Over the camera, notes as 3D blocks standing on the real keyboard instead of flat bars.
+    pub notes_3d: bool,
+    /// How opaque the 3D notes are in the middle, 0–1 (their edges always show more).
+    pub notes_3d_opacity: f32,
+    /// Depth of the 3D notes, as a fraction of their width.
+    pub notes_3d_depth: f32,
+    /// How far the 3D notes' halo reaches (1 = as designed).
+    pub notes_3d_glow_reach: f32,
     /// Frames per second cap; 0 leaves it to the display (vsync).
     pub fps_limit: u32,
     /// What is behind the notes.
@@ -148,6 +156,10 @@ impl Default for Settings {
             camera_brightness: 1.0,
             show_panel: true,
             show_keyboard: true,
+            notes_3d: false,
+            notes_3d_opacity: 0.4,
+            notes_3d_depth: 0.45,
+            notes_3d_glow_reach: 1.0,
             fps_limit: 0,
             background: Background::Theme,
             language: Language::Auto,
@@ -169,6 +181,9 @@ impl Settings {
         self.sparks = self.sparks.clamp(0.0, 3.0);
         self.relief = self.relief.clamp(0.0, 2.0);
         self.halo = self.halo.clamp(0.0, 3.0);
+        self.notes_3d_opacity = self.notes_3d_opacity.clamp(0.0, 1.0);
+        self.notes_3d_depth = self.notes_3d_depth.clamp(0.1, 1.5);
+        self.notes_3d_glow_reach = self.notes_3d_glow_reach.clamp(0.3, 3.0);
         self.flames.sanitize();
         self.smoke.sanitize();
         self.volume = self.volume.clamp(0.0, 1.5);

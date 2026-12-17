@@ -15,6 +15,7 @@
 use crate::colors::Palette;
 use crate::keyboard::Layout;
 use crate::keydetect;
+use crate::notes::{MAX_NOTES_3D, NotesInSpace};
 use crate::persist::Session;
 use crate::settings::{Background, LineEffect, Settings};
 use crate::shared::Frame;
@@ -83,7 +84,7 @@ impl Default for Canvas {
 /// The full-window quad drawn by the composition camera.
 struct ComposeQuad;
 
-#[derive(ShaderType, Clone, Copy, PartialEq, Default)]
+#[derive(ShaderType, Clone, Copy, PartialEq)]
 /// Uniform of `compose.wgsl`; mirrored field by field by its `Params` struct.
 struct ComposeParams {
     /// x: edge fade width, y: transparent background, zw: window size (logical px).
@@ -121,6 +122,45 @@ struct ComposeParams {
     smoke_box: Vec4,
     /// Glow colors along the keyboard, low to high (linear).
     smoke_colors: [Vec4; SMOKE_COLORS],
+    /// 3D notes: x: how many, y: brightness, z: the top of their rise (pixels above the line),
+    /// w: their glow (the halo setting).
+    notes_info: Vec4,
+    /// Rows of the camera → scene plane map (see [`SmokeFrame::to_plane`]); w: where the
+    /// camera is in that frame.
+    notes_plane: [Vec4; 3],
+    /// x: width of a screen pixel at unit distance, in scene pixels, for smooth edges; y: depth
+    /// of the notes (fraction of their width); z: their opacity in the middle; w: how far their
+    /// halo reaches.
+    notes_aa: Vec4,
+    /// The 3D notes, two vectors each (see [`NotesInSpace`]).
+    notes: [Vec4; 2 * MAX_NOTES_3D],
+}
+
+impl Default for ComposeParams {
+    // Written out: arrays this long have no derived `Default`.
+    fn default() -> Self {
+        Self {
+            settings: Vec4::ZERO,
+            background: Vec4::ZERO,
+            camera: Vec4::ZERO,
+            camera_rect: Vec4::ZERO,
+            to_scene_x: Vec4::ZERO,
+            to_scene_y: Vec4::ZERO,
+            to_scene_w: Vec4::ZERO,
+            line: Vec4::ZERO,
+            smoke: Vec4::ZERO,
+            smoke_eye: Vec4::ZERO,
+            smoke_x: Vec4::ZERO,
+            smoke_y: Vec4::ZERO,
+            smoke_z: Vec4::ZERO,
+            smoke_box: Vec4::ZERO,
+            smoke_colors: [Vec4::ZERO; SMOKE_COLORS],
+            notes_info: Vec4::ZERO,
+            notes_plane: [Vec4::ZERO; 3],
+            notes_aa: Vec4::ZERO,
+            notes: [Vec4::ZERO; 2 * MAX_NOTES_3D],
+        }
+    }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -416,12 +456,19 @@ fn noise_texture() -> Image {
 /// the focal length, that map is the plane in 3D: for a pinhole camera looking along z, the
 /// columns of `rays × scene_to_camera` are the plane's x and y axes and its origin, up to one
 /// common scale, which is fixed by taking a scene pixel as the unit.
+///
+/// The same map, inverted, gives the frame the 3D notes are traced in (see [`SmokeFrame`]).
+///
+/// The sides of the reference points are parallel on the picture (see `keydetect`), which no
+/// real rectangle standing on the keyboard would show: the plane's own y axis leans. Up is
+/// rather the direction across the keys that the picture shows going the way of the sides, in
+/// the middle of the keyboard, where the detection measured it.
 fn smoke_frame(
     layout: &Layout,
     corners: &webcam::Corners,
     focal: f32,
     aspect: f32,
-) -> Option<(Vec3, [Vec3; 3])> {
+) -> Option<SmokeFrame> {
     let to_camera = webcam::scene_to_camera(layout, corners)?;
     // Picture uv (0..1, y down) to the direction it is seen in, picture widths per focal length.
     let rays = Mat3::from_cols(
@@ -440,11 +487,52 @@ fn smoke_frame(
     let (along, down) = (along * sign, down * sign);
     let pixel = along.length() / layout.width;
     let x = along.try_normalize()?;
-    let up = -(down - x * down.dot(x)).try_normalize()?;
+    // The rays through a point of the line and a little above it span the plane, through the
+    // camera, that holds what the picture shows going the way of the sides there.
+    let span = layout.span_w / layout.width;
+    let up_at = |t: f32| -> Option<Vec3> {
+        let point = origin + along * (span * t);
+        let above = point - down * 0.01;
+        let up = point.cross(above).cross(x).try_normalize()?;
+        Some(if up.dot(above - point) < 0.0 { -up } else { up })
+    };
+    let up = up_at(0.5)?;
     let across = x.cross(up);
     let eye = -origin;
     let eye = Vec3::new(eye.dot(x), eye.dot(up), eye.dot(across)) / pixel;
-    Some((eye, [x, up, across]))
+    // The scene's own plane, for the 3D notes: a scene pixel along the keys, a scene pixel up (as
+    // the flat notes rise), and the plane's normal, as long as the first.
+    let right = along / layout.width;
+    let rise = -down / layout.height;
+    let normal = right.cross(rise).try_normalize()? * right.length();
+    let plane = Mat3::from_cols(right, rise, normal);
+    if plane.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let to_plane = plane.inverse();
+    Some(SmokeFrame {
+        eye,
+        axes: [x, up, across],
+        to_plane,
+        plane_eye: to_plane * -origin,
+        pixel,
+    })
+}
+
+/// The volume's frame seen from the camera (see [`smoke_frame`]).
+struct SmokeFrame {
+    /// Where the camera is, in scene pixels.
+    eye: Vec3,
+    /// Along the keys (low to high), up, and across the keyboard, in camera space.
+    axes: [Vec3; 3],
+    /// Camera space to the scene's plane, in scene pixels: along the keys from their left end,
+    /// up from the line the way the flat notes rise, and off the plane. The 3D notes are the flat
+    /// ones given depth there, so they stand exactly like them.
+    to_plane: Mat3,
+    /// Where the camera is in that frame.
+    plane_eye: Vec3,
+    /// Length of a scene pixel along the keys, in camera space.
+    pixel: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,6 +545,8 @@ fn sync_material(
     session: Res<Session>,
     webcam: Res<Webcam>,
     palette: Res<Palette>,
+    space: Res<NotesInSpace>,
+    canvas: Res<Canvas>,
     handles: Res<ComposeHandles>,
     mut materials: ResMut<Assets<ComposeMaterial>>,
     mut generation: Local<u64>,
@@ -505,11 +595,22 @@ fn sync_material(
             .camera_focal
             .unwrap_or(keydetect::DEFAULT_FOCAL as f32);
         let look = settings.smoke;
-        if settings.line_effect == LineEffect::Smoke
-            && let Some((eye, [x, y, z])) =
-                smoke_frame(&layout, &session.camera_points, focal, aspect)
+        // The volume's frame also places the 3D notes.
+        if let Some(SmokeFrame {
+            eye,
+            axes: [x, y, z],
+            to_plane,
+            plane_eye,
+            pixel,
+        }) = smoke_frame(&layout, &session.camera_points, focal, aspect)
         {
-            params.smoke = Vec4::new(1.0, focal, aspect, 0.5 * settings.glow * look.brightness);
+            let smoke = settings.line_effect == LineEffect::Smoke;
+            params.smoke = Vec4::new(
+                f32::from(smoke),
+                focal,
+                aspect,
+                0.5 * settings.glow * look.brightness,
+            );
             params.smoke_eye = eye.extend(look.density);
             params.smoke_x = x.extend(look.speed);
             params.smoke_y = y.extend(0.0);
@@ -524,6 +625,28 @@ fn sync_material(
                 let t = i as f32 / (SMOKE_COLORS - 1) as f32;
                 Vec4::from_array(palette.accent_at(t).to_f32_array())
             });
+            let rise = layout.top_y - layout.hit_y;
+            params.notes_info = Vec4::new(space.0.len() as f32, 1.0, rise, settings.halo);
+            // Mat3 is column-major: row i is (x_axis[i], y_axis[i], z_axis[i]).
+            let rows = to_plane.transpose();
+            params.notes_plane = [
+                rows.x_axis.extend(plane_eye.x),
+                rows.y_axis.extend(plane_eye.y),
+                rows.z_axis.extend(plane_eye.z),
+            ];
+            // A screen pixel seen at unit distance, in camera space, over a scene pixel's length:
+            // how wide a pixel is on a note, for smooth edges.
+            let screen = rect.width() * canvas.scale;
+            params.notes_aa = Vec4::new(
+                1.0 / (focal * screen.max(1.0) * pixel),
+                settings.notes_3d_depth,
+                settings.notes_3d_opacity,
+                settings.notes_3d_glow_reach,
+            );
+            for (i, note) in space.0.iter().enumerate() {
+                params.notes[2 * i] = note[0];
+                params.notes[2 * i + 1] = note[1];
+            }
         }
     }
     // A replaced camera texture (new frame size) needs the material's bind group rebuilt.

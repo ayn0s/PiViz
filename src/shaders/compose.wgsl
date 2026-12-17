@@ -41,6 +41,20 @@ struct Params {
     smoke_box: vec4<f32>,
     // Glow colors along the keyboard, low to high.
     smoke_colors: array<vec4<f32>, 8>,
+    // 3D notes: x: how many, y: brightness, z: the top of their rise (pixels above the line;
+    // they fade out over its last third), w: their glow (the halo setting).
+    notes_info: vec4<f32>,
+    // Rows of the camera -> scene plane map, in scene pixels (along the keys from their left end,
+    // up the way the flat notes rise, off the plane); w: where the camera is in that frame.
+    notes_plane: array<vec4<f32>, 3>,
+    // x: width of a screen pixel at unit distance, in scene pixels, for smooth edges; y: depth of
+    // the notes (fraction of their width); z: their opacity in the middle; w: how far their halo
+    // reaches.
+    notes_aa: vec4<f32>,
+    // Two vectors per note: (center along the keys, bottom, top, half width), in scene pixels
+    // from the left end of the keys on the line, then (linear color, 1 while held). Only the
+    // first `notes_info.x` are current.
+    notes: array<vec4<f32>, 256>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> params: Params;
@@ -152,19 +166,175 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
 }
 
+// The direction the camera sees `cam_uv` in, in the volume's frame (unit).
+fn camera_ray(cam_uv: vec2<f32>) -> vec3<f32> {
+    let f = params.smoke.y;
+    let d = vec3((cam_uv.x - 0.5) / f, (cam_uv.y - 0.5) * params.smoke.z / f, 1.0);
+    return normalize(vec3(
+        dot(params.smoke_x.xyz, d),
+        dot(params.smoke_y.xyz, d),
+        dot(params.smoke_z.xyz, d),
+    ));
+}
+
+// What the 3D notes give a camera ray: the nearest one's glass (display-range color, and how
+// much it covers the picture), and the glow gathered from every note it passes close to.
+struct NoteLight {
+    color: vec3<f32>,
+    cover: f32,
+    glow: vec3<f32>,
+}
+
+// Radius of the rounded edges, as a fraction of the note's smaller side across.
+const NOTE_ROUND: f32 = 0.9;
+// Blur radii of the glow around a note, as fractions of its half width: a tight one, a middle
+// one and a wide one, mixed like the levels of the bloom.
+const GLOW_RADII: vec3<f32> = vec3(0.6, 2.0, 6.0);
+// How much each radius adds.
+const GLOW_WEIGHTS: vec3<f32> = vec3(0.45, 0.35, 0.25);
+
+// The error function, closely enough for light (tanh approximation).
+fn erf_approx(x: f32) -> f32 {
+    return tanh(1.2025 * x);
+}
+
+// A box of half size `half` at the origin, blurred by a gaussian of radius `sigma`, at `p`: the
+// exact blur of a rectangle, separable into two error functions. Bloom is such a blur of the
+// light, so this glow spreads the same way as the flat notes': strongest along a bar, weaker past
+// its ends, adding up between notes close together.
+fn blurred_box(p: vec2<f32>, half: vec2<f32>, sigma: f32) -> f32 {
+    let k = 1.0 / (sigma * 1.41421356);
+    let x = erf_approx((p.x + half.x) * k) - erf_approx((p.x - half.x) * k);
+    let y = erf_approx((p.y + half.y) * k) - erf_approx((p.y - half.y) * k);
+    return 0.25 * x * y;
+}
+
+// Signed distance from `p` to a box of half size `half` with edges rounded by `r` (Inigo Quilez).
+fn rounded_box(p: vec3<f32>, half: vec3<f32>, r: f32) -> f32 {
+    let q = abs(p) - (half - vec3(r));
+    return length(max(q, vec3(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+
+// The 3D notes seen through `cam_uv`. Each is a flat note given depth: a rounded block of
+// glass standing on the scene's own plane, so it rises exactly like the flat notes, glowing like
+// neon: see-through in the middle, bright and more opaque where the eye grazes its sides.
+//
+// The ray is followed in the plane's frame (scene pixels). It first checks each note's box; for
+// the few it passes, it steps along by the distance to the note (sphere tracing), keeping the
+// closest it came, for edges smoothed over a pixel. The glow is the note blurred on the plane,
+// where the ray crosses it, as the bloom blurs the flat notes.
+fn notes_3d(cam_uv: vec2<f32>) -> NoteLight {
+    var out = NoteLight(vec3(0.0), 0.0, vec3(0.0));
+    let count = u32(params.notes_info.x);
+    if count == 0u {
+        return out;
+    }
+    let f = params.smoke.y;
+    let ray = vec3((cam_uv.x - 0.5) / f, (cam_uv.y - 0.5) * params.smoke.z / f, 1.0);
+    let rows = params.notes_plane;
+    let along = vec3(dot(rows[0].xyz, ray), dot(rows[1].xyz, ray), dot(rows[2].xyz, ray));
+    let dir = normalize(along);
+    let eye = vec3(rows[0].w, rows[1].w, rows[2].w);
+    // How wide a screen pixel is, in scene pixels, `t` along the ray.
+    let pixel_per_t = length(ray) / length(along) * params.notes_aa.x;
+    let inv = 1.0 / select(dir, vec3(1e-6), abs(dir) < vec3(1e-6));
+    // The light comes from above and from the camera's side of the plane.
+    let toward = select(-1.0, 1.0, eye.z > 0.0);
+    let light_dir = normalize(vec3(-0.35, 0.75, 0.55 * toward));
+    let top = params.notes_info.z;
+    // Where the ray crosses the plane, for the glow.
+    let crosses = abs(dir.z) > 1e-6 && -eye.z / dir.z > 0.0;
+    let on_plane = (eye + dir * (-eye.z / dir.z)).xy;
+    let plane_vanish = 1.0 - smoothstep(top * 0.65, top, on_plane.y);
+    var best = 1e30;
+    for (var i = 0u; i < count; i++) {
+        let a = params.notes[2u * i];
+        let note = params.notes[2u * i + 1u];
+        let center = vec2(a.x, (a.y + a.z) * 0.5);
+
+        // The glow: the note blurred at three radii, where the ray crosses the plane. Far from
+        // the widest blur it adds nothing: skip it.
+        let radii = GLOW_RADII * a.w * params.notes_aa.w;
+        let flat_half = vec2(a.w, (a.z - a.y) * 0.5);
+        let off = abs(on_plane - center) - flat_half;
+        if crosses && max(off.x, off.y) < 3.0 * radii.z {
+            let p = on_plane - center;
+            let blur = GLOW_WEIGHTS.x * blurred_box(p, flat_half, radii.x)
+                + GLOW_WEIGHTS.y * blurred_box(p, flat_half, radii.y)
+                + GLOW_WEIGHTS.z * blurred_box(p, flat_half, radii.z);
+            // Brighter for held notes.
+            out.glow += note.rgb * blur * (0.35 + 0.25 * note.w) * plane_vanish
+                * params.notes_info.w;
+        }
+
+        // The glass body.
+        let half = vec3(a.w, (a.z - a.y) * 0.5, a.w * params.notes_aa.y);
+        let o = eye - vec3(center, 0.0);
+        // The box with a margin for the smoothed edges: most notes miss it and stop here.
+        let margin = vec3(2.0);
+        let t0 = (-half - margin - o) * inv;
+        let t1 = (half + margin - o) * inv;
+        let near = max(max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z)), 0.0);
+        let far = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+        if far <= near || near >= best {
+            continue;
+        }
+        let r = min(half.x, half.z) * NOTE_ROUND;
+        var t = near;
+        var closest = 1e30;
+        var closest_t = near;
+        for (var k = 0; k < 40; k++) {
+            let d = rounded_box(o + dir * t, half, r);
+            if d < closest {
+                closest = d;
+                closest_t = t;
+            }
+            if d < 0.02 {
+                break;
+            }
+            t += max(d, 0.3);
+            if t > far {
+                break;
+            }
+        }
+        // Edges smoothed over a pixel: a ray passing within half a pixel still covers some.
+        let size = max(closest_t * pixel_per_t, 1e-3);
+        let edge_cover = 1.0 - smoothstep(-0.5 * size, 0.5 * size, closest);
+        if edge_cover > 0.0 && closest_t < best {
+            best = closest_t;
+            let p = o + dir * closest_t;
+            let height = center.y + p.y;
+            // Notes dissolve over the top third of their rise, like the flat notes.
+            let vanish = 1.0 - smoothstep(top * 0.65, top, height);
+            // The rounded box's normal: away from its inner core.
+            let q = abs(p) - (half - vec3(r));
+            var n = sign(p) * max(q, vec3(0.0));
+            if dot(n, n) < 1e-8 {
+                n = sign(p) * step(q.yzx, q) * step(q.zxy, q);
+            }
+            n = normalize(n);
+            // Seen edge-on, glass reflects and glows more: the sides light up, the middle stays
+            // see-through.
+            let grazing = pow(1.0 - abs(dot(n, dir)), 2.0);
+            let lit = max(dot(n, light_dir), 0.0);
+            // Held notes burn hotter where they meet the keyboard.
+            let heat = note.w * exp(-max(height, 0.0) / 40.0) * 1.5;
+            let color = note.rgb * (0.45 + 1.4 * grazing + 0.35 * lit + heat) * params.notes_info.y;
+            out.color = vec3(1.0) - exp(-color);
+            // Opaque as set in the middle, nearly fully at the edges.
+            out.cover = mix(params.notes_aa.z, 1.0, grazing) * 0.95 * vanish * edge_cover;
+        }
+    }
+    return out;
+}
+
 // The light the smoke volume sends along the camera ray through `cam_uv`: the ray crosses the
 // volume's box, and glowing smoke is gathered at evenly spaced points (offset per pixel, so the
 // steps do not show as bands), each dimmed by the smoke in front of it. Below the line, the box
 // goes on with the smoke mirrored and much fainter: a soft glow on the keys, as if they
 // reflected it.
 fn volume_smoke(cam_uv: vec2<f32>, pixel: vec2<f32>) -> vec3<f32> {
-    let f = params.smoke.y;
-    let d = vec3((cam_uv.x - 0.5) / f, (cam_uv.y - 0.5) * params.smoke.z / f, 1.0);
-    let dir = normalize(vec3(
-        dot(params.smoke_x.xyz, d),
-        dot(params.smoke_y.xyz, d),
-        dot(params.smoke_z.xyz, d),
-    ));
+    let dir = camera_ray(cam_uv);
     let eye = params.smoke_eye.xyz;
     let size = params.smoke_box;
     let lo = vec3(0.0, -size.y * MIRROR_DEPTH, -size.z);
@@ -262,6 +432,11 @@ fn over_camera(uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if params.smoke.x > 0.5 {
         light += volume_smoke(cam_uv, pixel);
     }
+    // The 3D notes: glass in front of the picture and of the smoke, and their glow.
+    let notes = notes_3d(cam_uv);
+    base = mix(base, notes.color, notes.cover);
+    // The glow saturates softly, as the tone mapping does to the bloom of the flat notes.
+    light = light * (1.0 - notes.cover * 0.7) + (vec3(1.0) - exp(-notes.glow));
     // Screen blend on display-encoded values, like the "Screen" blend mode of video tools.
     let a = to_srgb(base);
     let b = to_srgb(min(light, vec3(1.0)));

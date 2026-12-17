@@ -293,6 +293,26 @@ fn panel(
                                 t.tr("display.show_keyboard"),
                             ),
                         );
+                        ui.add_enabled(
+                            s.background == Background::Camera,
+                            egui::Checkbox::new(&mut s.notes_3d, t.tr("display.notes_3d")),
+                        );
+                        let in_3d = s.notes_3d && s.background == Background::Camera;
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_opacity, 0.0..=1.0)
+                                .text(t.tr("display.notes_3d_opacity")),
+                        );
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_depth, 0.1..=1.5)
+                                .text(t.tr("display.notes_3d_depth")),
+                        );
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_glow_reach, 0.3..=3.0)
+                                .text(t.tr("display.notes_3d_glow_reach")),
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(t.tr("display.background"));
                             ui.radio_value(
