@@ -19,14 +19,18 @@
 //! 6. tells the octave from where the white keys stop, when an end of the keyboard is filmed
 //!    (otherwise the keys are assumed centered; [`Detection::shift`] corrects it by hand);
 //! 7. extends the fit to both ends of the 88 keys (points 3 and 4, even off the picture) and puts
-//!    points 1 and 2 above them in the direction of the current points, high enough for the
-//!    scene to fill the picture, on the line toward the far edge's vanishing point.
+//!    points 1 and 2 straight up above them, high enough for the scene to fill the picture, on
+//!    the line toward the far edge's vanishing point. Straight up is perpendicular to the keyboard:
+//!    the far edge and the black keys are two perpendicular directions on it, and where each
+//!    vanishes in the picture tells the camera's focal length, hence the 3D direction of both and
+//!    the one perpendicular to them (see [`vertical`]). When the picture does not tell it, points
+//!    1 and 2 keep the direction of the current ones.
 
 use crate::homography;
 use crate::keyboard::Layout;
 use crate::shared::{FIRST_KEY, LAST_KEY, is_black};
 use crate::webcam::Corners;
-use bevy::math::{Mat3, Vec2};
+use bevy::math::{DMat3, DVec2, DVec3, Mat3, Vec2};
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -58,6 +62,11 @@ const MAX_FIT_ERROR: f32 = 0.22;
 const DEFAULT_HEIGHT: f32 = 5.0;
 /// Blobs that may be left out at each end of the row of keys.
 const MAX_SKIP: usize = 2;
+/// Focal length assumed when the picture does not tell it, in picture widths: a common webcam,
+/// about 60° across.
+pub const DEFAULT_FOCAL: f64 = 0.85;
+/// Focal lengths believed from the picture, in picture widths: about 90° to 22° across.
+const FOCAL_RANGE: (f64, f64) = (0.5, 2.5);
 
 /// Why no keyboard was found.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +102,8 @@ pub struct Detection {
     scale: Vec2,
     /// Whether keys were placed by hand: every key is then trusted, none is left out as a misread.
     manual: bool,
+    /// The camera's focal length, in picture widths, when the keys told it (see [`vertical`]).
+    pub focal: Option<f32>,
 }
 
 impl Detection {
@@ -232,6 +243,84 @@ fn facing(v: Vec2, toward: Vec2) -> Vec2 {
     if v.dot(toward) < 0.0 { -v } else { v }
 }
 
+/// The direction straight up from the keyboard (perpendicular to its surface) in the picture, at
+/// `at` on the far edge (work pixels, unit), and the focal length found on the way (picture
+/// widths) when the picture told it. `None` when the keys do not tell which way is up, or tell
+/// nonsense.
+///
+/// The far edge and the black keys are perpendicular on the keyboard. For a pinhole camera
+/// centered on the picture, the vanishing points `a` and `b` of two perpendicular directions
+/// satisfy `(a - c)·(b - c) = -f²`: that gives the focal length `f` (or a usual one when a direction
+/// shows no perspective), then both directions in 3D, and up as their cross product, on the
+/// camera's side of the keyboard.
+fn vertical(
+    size: Vec2,
+    edge: &Edge,
+    keys: &[Blob],
+    at: Vec2,
+    back: Vec2,
+) -> Option<(Vec2, Option<f64>)> {
+    let center = size.as_dvec2() / 2.0;
+    // Coordinates centered on the picture, in picture widths, homogeneous: z = 0 for a direction
+    // that shows no perspective.
+    let width = f64::from(size.x);
+    let local = |p: Vec2| (p.as_dvec2() - center) / width;
+    let along = match edge.vanishing() {
+        Some(v) => local(v).extend(1.0),
+        None => edge.direction.as_dvec2().extend(0.0),
+    };
+    let across = vanishing_point(keys.iter().map(|k| (local(k.center), k.axis.as_dvec2())))?;
+    let w = along.z * across.z;
+    let squared = -(along.x * across.x + along.y * across.y) / w;
+    let found = (w.abs() > 1e-12 && squared > 0.0)
+        .then(|| squared.sqrt().clamp(FOCAL_RANGE.0, FOCAL_RANGE.1));
+    let focal = found.unwrap_or(DEFAULT_FOCAL);
+    // Picture point (homogeneous) to the 3D direction it is seen in, camera looking along z.
+    let ray = |v: DVec3| DVec3::new(v.x / focal, v.y / focal, v.z);
+    let mut up = ray(along).cross(ray(across)).try_normalize()?;
+    let point = ray(local(at).extend(1.0));
+    // The camera, at the origin, is above the keyboard.
+    if up.dot(point) > 0.0 {
+        up = -up;
+    }
+    let lifted = point + up * 0.01;
+    if lifted.z <= 0.0 {
+        return None;
+    }
+    let picture = |p: DVec3| DVec2::new(p.x, p.y) / p.z * focal * width + center;
+    let direction = (picture(lifted) - picture(point))
+        .as_vec2()
+        .try_normalize()?;
+    // Seen from above and in front, up leads away from the player like the black keys do.
+    (direction.dot(back) > 0.0).then_some((direction, found))
+}
+
+/// Where lines through each point along its direction meet best (least squares), in homogeneous
+/// coordinates: z = 0 when they are parallel. `None` for fewer than two lines.
+fn vanishing_point(lines: impl Iterator<Item = (DVec2, DVec2)>) -> Option<DVec3> {
+    let mut sum = DMat3::ZERO;
+    let mut count = 0;
+    for (point, direction) in lines {
+        let normal = direction.perp().try_normalize()?;
+        // The line, as `l · (x, y, 1) = 0`.
+        let l = normal.extend(-normal.dot(point));
+        sum += DMat3::from_cols(l * l.x, l * l.y, l * l.z);
+        count += 1;
+    }
+    if count < 2 {
+        return None;
+    }
+    // The point is the eigenvector of the smallest eigenvalue: inverse iteration, slightly
+    // shifted so an exact meeting point does not make the matrix singular.
+    let trace = sum.x_axis.x + sum.y_axis.y + sum.z_axis.z;
+    let inverse = (sum + DMat3::IDENTITY * (trace * 1e-9)).inverse();
+    let mut v = DVec3::ONE.normalize();
+    for _ in 0..50 {
+        v = (inverse * v).try_normalize()?;
+    }
+    Some(v)
+}
+
 /// The reference rectangle in the units of the detection: x in white keys from the left end of
 /// the 88 keys, y from the far edge (0) to points 1 and 2 (−1). The top of the scene is at
 /// −1 / [`crate::webcam::REFERENCE_HEIGHT`].
@@ -268,8 +357,9 @@ fn gaps(values: &[f32]) -> Vec<f32> {
     values.windows(2).map(|w| w[1] - w[0]).collect()
 }
 
-/// Looks for a keyboard in an RGBA frame. `current` are the reference points in use: points 1
-/// and 2 keep their direction; their height is chosen so the scene fills the picture.
+/// Looks for a keyboard in an RGBA frame. Points 1 and 2 go straight up from the keyboard, or
+/// keep the direction of `current`, the reference points in use, when the picture does not tell
+/// which way is up; their height is chosen so the scene fills the picture.
 pub fn detect(
     width: u32,
     height: u32,
@@ -330,6 +420,12 @@ pub fn detect(
     let (first, kept) = label(&far_ends.iter().map(|f| f.0).collect::<Vec<_>>())
         .ok_or(DetectError::NotAKeyboard)?;
     let far_ends = &far_ends[kept];
+    // The keys kept, for their direction: a misread blob would bend it.
+    let kept_keys: Vec<Blob> = keys
+        .iter()
+        .filter(|k| far_ends.iter().any(|f| f.1 == k.ends()[1]))
+        .copied()
+        .collect();
 
     let scale = Vec2::new(
         gray.step as f32 / width as f32,
@@ -345,11 +441,16 @@ pub fn detect(
         direction,
         scale,
         manual: false,
+        focal: None,
     };
-    let rise = detection.rise(current);
+    let edge = detection.edge(first).ok_or(DetectError::NotAKeyboard)?;
+    let middle = far_ends.iter().map(|f| f.1).sum::<Vec2>() / far_ends.len() as f32;
+    let size = Vec2::new(gray.width as f32, gray.height as f32);
+    let up = vertical(size, &edge, &kept_keys, middle, back);
+    let rise = up.map_or_else(|| detection.rise(current), |(rise, _)| rise);
+    detection.focal = up.and_then(|(_, focal)| focal).map(|f| f as f32);
     // The projection must put the keys back where they were found: a stray blob or a wrong
     // labeling can fit the spacing along the edge and still be wrong in the picture.
-    let edge = detection.edge(first).ok_or(DetectError::NotAKeyboard)?;
     let errors = key_errors(&detection, &detection.place(&edge, rise, DEFAULT_HEIGHT));
     let typical_error = median(&errors);
     if typical_error.is_nan() || typical_error > 0.3 * median(&gaps(&detection.along)) {
@@ -1543,32 +1644,78 @@ mod tests {
     }
 
     /// A pinhole camera looking at the middle of the keyboard from `azimuth` degrees around it
-    /// (0: behind the player, 90: from the high end) and `elevation` degrees above it.
-    fn camera_view(azimuth: f32, elevation: f32) -> Mat3 {
-        use bevy::math::Vec3;
+    /// (0: behind the player, 90: from the high end) and `elevation` degrees above it: where a
+    /// point at keyboard coordinates `k`, `height` centimeters above the keyboard, is seen. The
+    /// camera is turned `roll` degrees around its axis.
+    fn camera(azimuth: f32, elevation: f32, roll: f32) -> impl Fn(Vec2, f32) -> Vec2 {
+        use bevy::math::{Quat, Vec3};
         let (a, e) = (azimuth.to_radians(), elevation.to_radians());
         let distance = 150.0;
         let eye = Vec3::new(a.sin() * e.cos(), -a.cos() * e.cos(), e.sin()) * distance;
         let forward = (-eye).normalize();
-        let right = forward.cross(Vec3::Z).normalize();
+        let turn = Quat::from_axis_angle(forward, roll.to_radians());
+        let right = turn * forward.cross(Vec3::Z).normalize();
         let up = right.cross(forward);
         let focal = W as f32 * 0.9 * distance / 130.0;
         // Keyboard coordinates to centimeters: white keys 2.35 cm, far edge 7.5 cm behind.
-        let project = |k: Vec2| {
-            let p = Vec3::new(k.x * 2.35 - 61.1, 7.5 - k.y * 2.5, 0.0) - eye;
+        move |k: Vec2, height: f32| {
+            let p = Vec3::new(k.x * 2.35 - 61.1, 7.5 - k.y * 2.5, height) - eye;
             let z = p.dot(forward);
             Vec2::new(
                 W as f32 / 2.0 + focal * p.dot(right) / z,
                 H as f32 / 2.0 - focal * p.dot(up) / z,
             )
-        };
+        }
+    }
+
+    /// The keyboard as seen by [`camera`], without roll.
+    fn camera_view(azimuth: f32, elevation: f32) -> Mat3 {
+        rolled_view(azimuth, elevation, 0.0)
+    }
+
+    /// The keyboard as seen by [`camera`].
+    fn rolled_view(azimuth: f32, elevation: f32, roll: f32) -> Mat3 {
+        let project = camera(azimuth, elevation, roll);
         let keys = [
             Vec2::new(0.0, 0.0),
             Vec2::new(WHITE_KEYS, 0.0),
             Vec2::new(WHITE_KEYS, 6.0),
             Vec2::new(0.0, 6.0),
         ];
-        view(keys.map(project))
+        view(keys.map(|k| project(k, 0.0)))
+    }
+
+    /// Angle, in degrees, between the direction of points 1 and 2 in `found` and straight up
+    /// from the keyboard as `camera` sees it, in the middle of the keys found.
+    fn tilt_error(found: &Detection, azimuth: f32, elevation: f32, roll: f32) -> f32 {
+        let project = camera(azimuth, elevation, roll);
+        let size = Vec2::new(W as f32, H as f32);
+        let middle = found.keys.iter().sum::<Vec2>() / found.keys.len() as f32 * size;
+        let view = rolled_view(azimuth, elevation, roll);
+        let on_keyboard = homography::apply(&view.inverse(), middle).unwrap();
+        let up = (project(on_keyboard, 10.0) - project(on_keyboard, 0.0)).normalize();
+        let [top_left, _, _, left] = found.corners.map(|c| Vec2::from(c) * size);
+        let rise = (top_left - left).normalize();
+        rise.angle_to(up).to_degrees().abs()
+    }
+
+    #[test]
+    fn points_1_and_2_go_straight_up() {
+        // Points 1 and 2 lying far to the right: the result must not follow them.
+        let slanted: Corners = [[0.4, 0.55], [0.95, 0.5], [0.9, 0.62], [0.1, 0.62]];
+        for elevation in [25.0, 40.0, 60.0] {
+            for azimuth in [0.0, 15.0, 30.0, 45.0, -30.0] {
+                for roll in [0.0, 20.0, -25.0] {
+                    let view = rolled_view(azimuth, elevation, roll);
+                    let found = detect(W, H, &render(&view, true), &slanted)
+                        .unwrap_or_else(|e| panic!("{elevation} {azimuth} {roll}: {e:?}"));
+                    let error = tilt_error(&found, azimuth, elevation, roll);
+                    // Usually under a degree; up to 5° when the far edge vanishes far away and
+                    // its vanishing point, from the spacing of the keys, is less sure.
+                    assert!(error < 6.0, "{elevation} {azimuth} {roll}: {error:.1}°");
+                }
+            }
+        }
     }
 
     /// Largest distance between a black key projected through the points and the real one.
@@ -1651,10 +1798,12 @@ mod tests {
             Ok(d) => {
                 let typical = median(&key_errors(d, &d.corners));
                 eprintln!(
-                    "{} keys, first {}, typical key error {typical:.1} work px, corners {:?}",
+                    "{} keys, first {}, typical key error {typical:.1} work px, corners {:?}, \
+                     focal {:?}",
                     d.keys.len(),
                     d.first,
-                    d.corners
+                    d.corners,
+                    d.focal
                 );
             }
             Err(e) => eprintln!("{e:?}"),

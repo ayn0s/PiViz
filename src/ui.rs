@@ -11,7 +11,7 @@ use crate::i18n::{Language, Tr};
 use crate::keyboard::Layout;
 use crate::midi_live::{LiveCmd, MidiLive};
 use crate::persist::{Library, Session};
-use crate::settings::{Background, Settings};
+use crate::settings::{Background, LineEffect, Settings};
 use crate::shared::LoadSoundFont;
 use crate::virtual_camera::{FPS_CHOICES, Feed, VirtualCamera};
 use crate::webcam::{self, Calibration, CameraMode, Corners, DetectState, Webcam};
@@ -293,6 +293,26 @@ fn panel(
                                 t.tr("display.show_keyboard"),
                             ),
                         );
+                        ui.add_enabled(
+                            s.background == Background::Camera,
+                            egui::Checkbox::new(&mut s.notes_3d, t.tr("display.notes_3d")),
+                        );
+                        let in_3d = s.notes_3d && s.background == Background::Camera;
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_opacity, 0.0..=1.0)
+                                .text(t.tr("display.notes_3d_opacity")),
+                        );
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_depth, 0.1..=1.5)
+                                .text(t.tr("display.notes_3d_depth")),
+                        );
+                        ui.add_enabled(
+                            in_3d,
+                            egui::Slider::new(&mut s.notes_3d_glow_reach, 0.3..=3.0)
+                                .text(t.tr("display.notes_3d_glow_reach")),
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(t.tr("display.background"));
                             ui.radio_value(
@@ -340,6 +360,36 @@ fn panel(
                         ui.add(
                             egui::Slider::new(&mut s.halo, 0.0..=3.0).text(t.tr("display.halo")),
                         );
+                        ui.separator();
+                        // The line's effect, and the look of the one chosen (each keeps its own).
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(t.tr("display.line_effect"));
+                            for effect in LineEffect::ALL {
+                                ui.radio_value(
+                                    &mut s.line_effect,
+                                    effect,
+                                    t.tr(effect.label_key()),
+                                );
+                            }
+                        });
+                        let look = s.line_look_mut();
+                        ui.add(
+                            egui::Slider::new(&mut look.height, 0.3..=2.5)
+                                .text(t.tr("display.effect_height")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut look.brightness, 0.0..=3.0)
+                                .text(t.tr("display.effect_brightness")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut look.speed, 0.0..=3.0)
+                                .text(t.tr("display.effect_speed")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut look.density, 0.2..=2.0)
+                                .text(t.tr("display.effect_density")),
+                        );
+                        ui.separator();
                         egui::ComboBox::from_label(t.tr("display.fps_limit"))
                             .selected_text(fps_limit_name(s.fps_limit, t))
                             .show_ui(ui, |ui| {

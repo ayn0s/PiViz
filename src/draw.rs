@@ -219,6 +219,9 @@ pub struct DrawMaterial {
     /// x: relief, y: halo, z: hit line y, w: top of the screen.
     #[uniform(0)]
     params: Vec4,
+    /// x: the line's effect ([`crate::settings::LineEffect::shader_id`]), y: its density.
+    #[uniform(1)]
+    line: Vec4,
 }
 
 impl Material2d for DrawMaterial {
@@ -297,7 +300,10 @@ fn setup(
     fill_mesh(&mut mesh, &[EMPTY]);
     let handles = DrawHandles {
         mesh: meshes.add(mesh),
-        material: materials.add(DrawMaterial { params: Vec4::ONE }),
+        material: materials.add(DrawMaterial {
+            params: Vec4::ONE,
+            line: Vec4::ZERO,
+        }),
     };
     commands.spawn((
         Mesh2d(handles.mesh.clone()),
@@ -366,10 +372,22 @@ fn sync_material(
         return;
     }
     let params = Vec4::new(settings.relief, settings.halo, layout.hit_y, layout.top_y);
-    if let Some(mut material) = materials.get_mut(&handles.material)
-        && material.params != params
+    let line = Vec4::new(
+        settings.line_effect.shader_id(),
+        settings.line_look().density,
+        0.0,
+        0.0,
+    );
+    // Settings change for many other reasons: a rebuilt material costs a new bind group.
+    if materials
+        .get(&handles.material)
+        .is_some_and(|m| m.params == params && m.line == line)
     {
+        return;
+    }
+    if let Some(mut material) = materials.get_mut(&handles.material) {
         material.params = params;
+        material.line = line;
     }
 }
 

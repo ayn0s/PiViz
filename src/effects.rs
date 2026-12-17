@@ -6,7 +6,7 @@ use crate::colors::Palette;
 use crate::compose::MainCamera;
 use crate::draw::DrawList;
 use crate::keyboard::Layout;
-use crate::settings::{Background, Settings, glow};
+use crate::settings::{Background, LineEffect, Settings, glow};
 use crate::shared::{FIRST_KEY, Frame, KeyHit, KeyLights, LAST_KEY};
 use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::tonemapping::DebandDither;
@@ -20,10 +20,45 @@ const MAX_PARTICLES: usize = 6000;
 const Z_GLOW: f32 = 13.0;
 /// Z of the particles: above everything else in the scene.
 const Z_PARTICLES: f32 = 14.0;
-/// Height of the flame strip running along the whole keyboard.
-const BASE_FLAME_HEIGHT: f32 = 45.0;
-/// Extra height of the flame above a fully lit key.
-const KEY_FLAME_HEIGHT: f32 = 75.0;
+/// The size of the line's effect, in pixels, before the height setting.
+struct LineShape {
+    /// Height of the strip running along the whole keyboard.
+    base: f32,
+    /// Extra height above a fully lit key.
+    key: f32,
+    /// Width above a lit key, in white keys.
+    key_width: f32,
+}
+
+/// Flames: low tongues along the line, taller over played keys.
+const FLAMES: LineShape = LineShape {
+    base: 45.0,
+    key: 75.0,
+    key_width: 2.4,
+};
+/// Smoke: it thins out long before the top of its strip, which is room to dissolve, not a
+/// visible edge.
+const SMOKE: LineShape = LineShape {
+    base: 160.0,
+    key: 160.0,
+    key_width: 3.2,
+};
+
+impl LineShape {
+    /// The shape of `effect`.
+    fn of(effect: LineEffect) -> &'static Self {
+        match effect {
+            LineEffect::Flames => &FLAMES,
+            LineEffect::Smoke => &SMOKE,
+        }
+    }
+}
+
+/// Whether the line's effect is drawn by the composition rather than flat in the scene: the smoke
+/// over the camera is a 3D volume (see compose.wgsl).
+fn drawn_in_3d(settings: &Settings) -> bool {
+    settings.background == Background::Camera && settings.line_effect == LineEffect::Smoke
+}
 /// Seconds for a key flame to grow, and to die down after release.
 const FLAME_RISE: f32 = 0.18;
 /// Seconds for a key's flame to die down after release.
@@ -100,6 +135,8 @@ struct Particles {
     glow: [f32; 128],
     /// Smoothed flame level per key, eased in and out so flames never pop.
     flame: [f32; 128],
+    /// Animation time of the line's effect: seconds, times its speed setting, wrapped every hour.
+    clock: f32,
 }
 
 impl Particles {
@@ -178,6 +215,7 @@ impl Plugin for EffectsPlugin {
             ember_debt: [0.0; 128],
             glow: [0.0; 128],
             flame: [0.0; 128],
+            clock: 0.0,
         })
         .add_systems(Startup, setup)
         .add_systems(
@@ -274,35 +312,48 @@ fn spawn_bursts(
     }
 }
 
-/// The flame strip along the whole keyboard, in the glow color (solid or gradient).
+/// The flames or smoke along the whole keyboard, in the glow color (solid or gradient).
 fn base_flame(
     time: Res<Time>,
     layout: Res<Layout>,
     palette: Res<Palette>,
     settings: Res<Settings>,
+    mut particles: ResMut<Particles>,
     mut draw: ResMut<DrawList>,
 ) {
+    let look = settings.line_look();
+    // Its own clock, so changing the speed does not make it jump.
+    particles.clock = (particles.clock + time.delta_secs() * look.speed) % 3600.0;
+    // The smoke over the camera, and the soft line under it, are drawn by the composition.
+    if drawn_in_3d(&settings) {
+        return;
+    }
     let (layout, palette) = (&*layout, &*palette);
+    let brightness = settings.glow * look.brightness;
     let color = |k: f32| move |x: f32| glow(palette.accent_at(layout.keyboard_t(x)), k);
     draw.flame_strip(
         Vec2::new(0.0, layout.hit_y - 1.0),
-        Vec2::new(layout.span_w, BASE_FLAME_HEIGHT),
-        time.elapsed_secs_wrapped(),
+        Vec2::new(
+            layout.span_w,
+            LineShape::of(settings.line_effect).base * look.height,
+        ),
+        particles.clock,
         // Soft ends instead of a hard cut at the sides.
         0.08,
         false,
-        color(0.5 * settings.glow),
+        color(0.5 * brightness),
     );
-    // Without the keyboard, a softer flame also hangs below the line down to the window edge.
+    // Without the keyboard, a softer copy also hangs below the line down to the window edge, over
+    // the camera too, mirrored on the keys (the smoke volume has its own mirror there).
     let below = layout.hit_y - layout.bottom_y;
     if !layout.keyboard && below > 1.0 {
         draw.flame_strip(
             Vec2::new(0.0, layout.hit_y + 1.0),
             Vec2::new(layout.span_w, below),
-            time.elapsed_secs_wrapped(),
+            particles.clock,
             0.08,
             true,
-            color(0.35 * settings.glow),
+            color(0.35 * brightness),
         );
     }
 }
@@ -319,7 +370,10 @@ fn update_glows(
     mut glows: Query<(&KeyGlow, &mut Sprite, &mut Transform, &mut Visibility)>,
 ) {
     let dt = time.delta_secs();
-    let now = time.elapsed_secs_wrapped();
+    let now = particles.clock;
+    let look = *settings.line_look();
+    let shape = LineShape::of(settings.line_effect);
+    let flat = !drawn_in_3d(&settings);
     let beam_height = (layout.top_y - layout.hit_y) * 0.4;
     for (KeyGlow(key), mut sprite, mut tf, mut vis) in &mut glows {
         let k = *key as usize;
@@ -334,22 +388,24 @@ fn update_glows(
             (*flame - dt / FLAME_FALL).max(0.0)
         };
         let eased = *flame * *flame * (3.0 - 2.0 * *flame);
-        if eased > 0.0 {
-            let height = BASE_FLAME_HEIGHT + KEY_FLAME_HEIGHT * eased;
+        // The smoke volume over the camera rises from played keys by itself (compose.wgsl).
+        if eased > 0.0 && flat {
+            let height = (shape.base + shape.key * eased) * look.height;
+            let width = layout.white_w * shape.key_width;
             draw.flame(
                 Vec2::new(x, layout.hit_y - 1.0),
-                Vec2::new(layout.white_w * 2.4, height),
+                Vec2::new(width, height),
                 now,
-                glow(color, 0.8 * settings.glow * eased),
+                glow(color, 0.8 * settings.glow * look.brightness * eased),
                 1.0,
             );
             let below = layout.hit_y - layout.bottom_y;
             if !layout.keyboard && below > 1.0 {
                 draw.flame_down(
                     Vec2::new(x, layout.hit_y + 1.0),
-                    Vec2::new(layout.white_w * 2.4, (height * 0.5).min(below)),
+                    Vec2::new(width, (height * 0.5).min(below)),
                     now,
-                    glow(color, 0.5 * settings.glow * eased),
+                    glow(color, 0.5 * settings.glow * look.brightness * eased),
                     1.0,
                 );
             }
@@ -369,7 +425,7 @@ fn update_glows(
         vis.set_if_neq(Visibility::Inherited);
         draw.beam(
             Vec2::new(x, layout.hit_y),
-            layout.note_w[k] * 2.2,
+            layout.note_w[k] * 2.8,
             beam_height * level.min(1.2),
             glow(color, 0.25 * settings.glow * level),
         );

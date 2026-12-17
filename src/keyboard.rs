@@ -168,7 +168,7 @@ impl Plugin for KeyboardPlugin {
 fn update_layout(canvas: Res<Canvas>, settings: Res<Settings>, mut layout: ResMut<Layout>) {
     let (w, h) = (canvas.size.x, canvas.size.y);
     // Over the camera, the scene is laid out as without a keyboard: margins to fade out in, and
-    // flames mirrored below the line.
+    // flames mirrored below the line, onto the real keys.
     let keyboard = settings.show_keyboard && settings.background != Background::Camera;
     if w > 1.0
         && h > 1.0

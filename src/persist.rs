@@ -35,6 +35,9 @@ pub struct Session {
     /// Reference points in the camera image (they depend on where the camera stands, not on
     /// the profile).
     pub camera_points: Corners,
+    /// The camera's focal length in picture widths, as the keyboard detection found it; `None`
+    /// until then (a usual webcam is assumed). Places the smoke volume in 3D over the camera.
+    pub camera_focal: Option<f32>,
     /// Whether the clean picture is sent to the virtual webcam (see [`crate::virtual_camera`]).
     pub virtual_camera: bool,
     /// Whether the webcam's own picture is passed on to the raw virtual webcam.
@@ -54,6 +57,7 @@ impl Default for Session {
             api_enabled: true,
             api_port: crate::api::DEFAULT_PORT,
             camera_points: DEFAULT_CORNERS,
+            camera_focal: None,
             virtual_camera: false,
             raw_camera: false,
             virtual_camera_fps: 60,
@@ -209,6 +213,7 @@ mod tests {
             raw_camera: true,
             virtual_camera_fps: 30,
             camera_points: [[0.1, 0.5], [0.9, 0.52], [0.95, 0.7], [0.05, 0.68]],
+            camera_focal: Some(1.1),
         };
         let text = toml::to_string_pretty(&SavedState {
             settings: settings.clone(),
